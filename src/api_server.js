@@ -391,12 +391,53 @@ async function recalculateRecommendedSP(pool, skuId) {
 
 
 // ── Persist live-calculated RecommendedSP for Basic Recommendations ──
-// Runs after computing rows, in chunks, so the variance check on push
-// has a real number to compare against instead of NULL.
+// The push variance check compares against InternalProducts.RecommendedSP,
+// so the stored value must always match what the table shows.
+//
+// This used to UPDATE every row on every page load (~5,500 writes in 14
+// batches, for every user, every time). Now it first reads the currently
+// stored values and only writes the rows whose RecommendedSP actually
+// changed, so a normal page load does zero writes. The stored value ends up
+// exactly the same as before — it just isn't re-written when it is unchanged.
+// RecommendedSPUpdatedAt therefore now means "when the recommendation last
+// changed" instead of "when someone last opened the page".
 async function persistRecommendedSP(pool, rows) {
+  if (!rows || rows.length === 0) return 0;
+
+  // 1. Currently stored values — targeted lookup for a few SKUs, a single
+  //    whole-table read (SKU_ID + RecommendedSP only) for the big list.
+  const stored = new Map();
+  if (rows.length <= 20) {
+    const readReq = pool.request();
+    const params = rows.map((row, idx) => {
+      readReq.input(`s${idx}`, sql.NVarChar(100), row.SKU_ID);
+      return `@s${idx}`;
+    });
+    const cur = await readReq.query(
+      `SELECT SKU_ID, RecommendedSP FROM InternalProducts WHERE SKU_ID IN (${params.join(', ')})`
+    );
+    for (const r of cur.recordset) stored.set(normSku(r.SKU_ID), r.RecommendedSP);
+  } else {
+    const cur = await pool.request().query(`SELECT SKU_ID, RecommendedSP FROM InternalProducts`);
+    for (const r of cur.recordset) stored.set(normSku(r.SKU_ID), r.RecommendedSP);
+  }
+
+  // 2. Keep only rows that are new or changed (null → value, value → null,
+  //    or a different amount; stored column is DECIMAL(10,2)).
+  const changed = rows.filter((row) => {
+    const key = normSku(row.SKU_ID);
+    if (!stored.has(key)) return false;                 // SKU not in InternalProducts — nothing to update
+    const was = stored.get(key);
+    const now = row.RecommendedSP;
+    if (was == null && now == null) return false;
+    if (was == null || now == null) return true;
+    return Math.abs(Number(was) - Number(now)) >= 0.005;
+  });
+
+  // 3. Write only the changed rows, in chunks.
   const CHUNK_SIZE = 400; // stay well under SQL Server's parameter limit
-  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-    const chunk = rows.slice(i, i + CHUNK_SIZE);
+  for (let i = 0; i < changed.length; i += CHUNK_SIZE) {
+    const chunk = changed.slice(i, i + CHUNK_SIZE);
     const request = pool.request();
     const valuesClauses = chunk.map((row, idx) => {
       request.input(`sku${idx}`, sql.NVarChar(100), row.SKU_ID);
@@ -413,6 +454,11 @@ async function persistRecommendedSP(pool, rows) {
     `;
     await request.query(query);
   }
+
+  if (changed.length > 0) {
+    console.log(`💾 persistRecommendedSP — ${changed.length} of ${rows.length} rows changed and written`);
+  }
+  return changed.length;
 }
 
 
@@ -724,42 +770,83 @@ function buildBasicRecommendationRow(product, categorySettings, competitor = nul
 }
 
 // ── GET /api/internal-recommendations ─────────────────────────
-// Basic Recommendations: ACTIVE + IN-STOCK products (PP may or may not be
+// THE recommendations table: ACTIVE + IN-STOCK products (PP may or may not be
 // set — rows without PP are listed so the PP can be set from the row).
 // Every row also carries its competitor summary when the SKU is matched with
 // any competitor (SKU match only). Matched rows get the competitor-aware
 // Recommended SP (1% below the lowest in-stock competitor, never below the
 // floor); unmatched rows get the plain floor.
-// Computed live on every request, and persisted to SQL so the variance
+// Computed live on every request from the current CompetitorPrices + PP + SP,
+// and the result is saved to SQL (only rows that changed) so the variance
 // check on push has a real value to compare against.
+//
+// Speed: the independent queries run in parallel, the response is gzip'd
+// (it is several MB of JSON for 5,000+ rows), and saving RecommendedSP to SQL
+// happens AFTER the response is sent so the user never waits for it.
+// Per-stage timings are logged ("⏱") to show where any remaining time goes.
+const _gzip = require('util').promisify(require('zlib').gzip);
+
 app.get('/api/internal-recommendations', requireAuth, async (req, res) => {
+  const t0 = Date.now();
+  const timings = {};
+  const timed = async (label, promise) => {
+    const s = Date.now();
+    const value = await promise;
+    timings[label] = Date.now() - s;
+    return value;
+  };
+
   let pool;
   try {
-    pool = await getSqlPool();
+    pool = await timed('pool', getSqlPool());
 
-    const categorySettings = await loadCategorySettings(pool);
-    const internalProducts = await loadActiveInStockInternalProducts(pool);
-    const competitorMap    = await loadCompetitorSummaryMap(pool);
+    // These four don't depend on each other — run them together.
+    const [categorySettings, internalProducts, competitorMap, scope] = await Promise.all([
+      timed('settings',    loadCategorySettings(pool)),
+      timed('products',    loadActiveInStockInternalProducts(pool)),
+      timed('competitors', loadCompetitorSummaryMap(pool)),
+      timed('scope',       getUserScope(req)),
+    ]);
 
+    const tBuild = Date.now();
     const rows = internalProducts.map(product =>
       buildBasicRecommendationRow(product, categorySettings, competitorMap.get(normSku(product.SKU_ID)))
     );
+    timings.build = Date.now() - tBuild;
 
-    // Persist so the variance check on push has a real value to compare against.
-    try {
-      await persistRecommendedSP(pool, rows);
-    } catch (persistErr) {
-      console.error('⚠️ Failed to persist RecommendedSP (non-fatal):', persistErr.message);
-    }
-
-    const scope = await getUserScope(req);
     const visibleRows = scope.filterRows(rows);
     const matchedCount = rows.filter(r => r.HasCompetitor).length;
-    console.log(`✅ /api/internal-recommendations — ${visibleRows.length} rows served (${rows.length} active + in-stock products, ${matchedCount} competitor-matched)`);
-    res.json({ success: true, data: visibleRows });
+
+    // Send (gzip'd when the browser accepts it).
+    const tSend = Date.now();
+    const payload = JSON.stringify({ success: true, data: visibleRows });
+    if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      const zipped = await _gzip(payload);
+      res.set({
+        'Content-Type'    : 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Vary'            : 'Accept-Encoding',
+      });
+      res.send(zipped);
+    } else {
+      res.type('application/json').send(payload);
+    }
+    timings.send = Date.now() - tSend;
+
+    console.log(
+      `✅ /api/internal-recommendations — ${visibleRows.length} rows served (${rows.length} active + in-stock products, ${matchedCount} competitor-matched) ` +
+      `⏱ total ${Date.now() - t0}ms | ` +
+      Object.entries(timings).map(([k, v]) => `${k} ${v}ms`).join(', ') +
+      ` | ${(payload.length / 1024 / 1024).toFixed(1)} MB raw`
+    );
+
+    // After the response: save changed RecommendedSP values (non-fatal).
+    persistRecommendedSP(pool, rows).catch((persistErr) => {
+      console.error('⚠️ Failed to persist RecommendedSP (non-fatal):', persistErr.message);
+    });
   } catch (err) {
     console.error('❌ /api/internal-recommendations error:', err.message);
-    res.status(500).json({ success: false, error: err.message });
+    if (!res.headersSent) res.status(500).json({ success: false, error: err.message });
   }
 });
 
