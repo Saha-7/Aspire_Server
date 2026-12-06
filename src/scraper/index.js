@@ -22,8 +22,8 @@
 
 require('dotenv').config();
 
-const { fetchPage }                                                  = require('./fetchPage');
-const { ensureDir, readJson, writeJson, getPaths, rebuildPriceFile } = require('./fileHelpers');
+const { fetchPage }                                                  = require('./Fetchpage');
+const { ensureDir, readJson, writeJson, getPaths, rebuildPriceFile } = require('./Filehelpers');
 const { scrapeAndSave }                                              = require('./scrapeProduct');
 const { createLimiter }                                              = require('./concurrency');
 const { createMutex }                                                = require('./mutex');
@@ -53,7 +53,15 @@ async function collectUrlsForCategory(store, startUrl, urlsCachePath, limit) {
   let pageNum    = 1;
   let dupesSkipped = 0;
 
+  // Safety cap: a parser whose "next page" never ends would otherwise keep
+  // paying for listing pages forever. SCRAPE_MAX_LISTING_PAGES (default 60).
+  const maxPages = Number(process.env.SCRAPE_MAX_LISTING_PAGES) || 60;
+
   while (currentUrl) {
+    if (pageNum > maxPages) {
+      log('WARN', 'index.js', 'collectUrlsForCategory', `Stopped at ${maxPages} listing pages for ${startUrl} (SCRAPE_MAX_LISTING_PAGES)`);
+      break;
+    }
     if (visitedListingUrls.has(currentUrl)) {
       console.log(`  ⚠️  Pagination loop detected at ${currentUrl} — stopping`);
       log('WARN', 'index.js', 'collectUrlsForCategory', `Pagination loop detected at ${currentUrl} — stopping`);
@@ -341,8 +349,8 @@ module.exports = { scrapeAll, scrapeCategory, reportParserHealth };
 
 // require('dotenv').config();
 
-// const { fetchPage }                                                  = require('./fetchPage');
-// const { ensureDir, readJson, writeJson, getPaths, rebuildPriceFile } = require('./fileHelpers');
+// const { fetchPage }                                                  = require('./Fetchpage');
+// const { ensureDir, readJson, writeJson, getPaths, rebuildPriceFile } = require('./Filehelpers');
 // const { scrapeAndSave }                                              = require('./scrapeProduct');
 // const { createLimiter }                                              = require('./concurrency');
 // const { createMutex }                                                = require('./mutex');

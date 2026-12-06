@@ -30,7 +30,9 @@ const {
   calculateRecommendedPrice,
   resolveEffectivePP,   // ← NEW
   getBusinessVars,      // ← NEW
-  loadAllInternalProducts
+  loadAllInternalProducts,
+  loadActiveInStockInternalProducts,
+  loadInternalProductBySku
 } = require('./recommendation_engine');
 
 
@@ -42,12 +44,19 @@ const {
 const { scrapeProduct }    = require('./scraper/scrapeProduct');
 const { upsertOneProduct } = require('./services/competitorPriceService');
 const { STORES }           = require('./urls');
+const { computeRecommendedSP, computeFloor, getProductWeightKg } = require('./services/pricing');
+const { getGlobalScrapeLimiter } = require('./scraper/concurrency');
 const { runScheduler,runManualScraper, getManualScraperCategories, }     = require('./scheduler/index'); // ← ADDED
 
 const session        = require('express-session');
 const { msalClient } = require('./auth/msalConfig');
 const { requireAuth } = require('./auth/authMiddleware');
 const { requireRole } = require('./auth/authMiddleware');
+const { getUserScope, partitionSkus, requireWriteAccess } = require('./services/accessScope'); // category/brand RBAC
+
+// Audit log (dbo.AuditEvents) — see src/audit/auditService.js
+const audit = require('./audit/auditService');
+const { MODULES, ACTIONS, SOURCES, STATUS } = audit;
 
 const app  = express();
 const PORT = process.env.PORT || 8000;
@@ -73,16 +82,45 @@ app.use(cors({
 // Default limit is 100kb - a full-catalog stock export sends ~8,500 SKUs (~130kb).
 app.use(express.json({ limit: '2mb' }));
 
+// ── Clean incoming SKUs the same way InternalProducts stores them ──
+// InternalProducts.SKU_ID holds the CLEANED SKU (normalizeSKU: Greek/Cyrillic
+// look-alikes -> Latin, invisible characters removed, special spaces/hyphens
+// -> normal, ™ kept). A SKU pasted into an upload straight from Shopify may
+// still have the original characters, so it is cleaned here before any
+// "WHERE SKU_ID = ..." lookup. Cleaning an already-clean SKU changes nothing.
+const { normalizeSKU } = require('./services/azureSqlService');
+const SKU_ROUTES = new Set([
+  '/api/update-pp', '/api/push-to-shopify', '/api/validate-skus',
+  '/api/bulk-update-pp', '/api/stock-snapshot', '/api/bulk-update-stock',
+]);
+const cleanSkuValue = (v) => (typeof v === 'string' ? (normalizeSKU(v) ?? '') : v);
+app.use((req, res, next) => {
+  if (!SKU_ROUTES.has(req.path) || !req.body || typeof req.body !== 'object') return next();
+  const b = req.body;
+  if (typeof b.skuId === 'string') b.skuId = cleanSkuValue(b.skuId);
+  if (Array.isArray(b.skus)) b.skus = b.skus.map(cleanSkuValue);
+  if (Array.isArray(b.rows)) {
+    for (const row of b.rows) {
+      if (row && typeof row.skuId === 'string') row.skuId = cleanSkuValue(row.skuId);
+    }
+  }
+  next();
+});
+
 // Trust proxy — required for secure cookies behind Azure's load balancer
 app.set('trust proxy', 1);
+
+// Production (Azure, https, cross-site SWA -> App Service) needs secure + SameSite=None.
+// Local http://localhost needs secure:false + lax, otherwise the browser drops the cookie.
+const isProd = process.env.AZURE_ENV === 'production';
 
 app.use(session({
   secret           : process.env.SESSION_SECRET || 'dev-secret-change-in-prod',
   resave           : false,
   saveUninitialized: false,
   cookie: {
-    secure  : true,
-    sameSite: 'none',
+    secure  : isProd,
+    sameSite: isProd ? 'none' : 'lax',
     httpOnly: true,
     maxAge  : 24 * 60 * 60 * 1000, // 24 hours
   },
@@ -92,6 +130,18 @@ app.use(session({
 
 
 app.use('/api/sync', require('./routes/syncRoutes'));
+
+// Admin-only, read-only category/brand -> salesperson mapping (Settings tab)
+app.use('/api/salesperson-mapping', requireRole('admin'),
+        require('./routes/salespersonMappingRoutes')(getSqlPool));
+
+// Brand-wise business variables (Settings → Business Variables)
+app.use('/api/business-variables', requireAuth,
+        require('./routes/businessVariablesRoutes')(getSqlPool));
+
+// Admin-only audit log: filterable events + activity feed (read-only)
+app.use('/api/audit', requireRole('admin'),
+        require('./routes/auditRoutes')(getSqlPool));
 
 
 
@@ -116,21 +166,36 @@ app.get('/callback', async (req, res) => {
     const response = await msalClient.acquireTokenByCode(tokenRequest);
     const email = response.account.username.toLowerCase();
 
+    // Shared pool: never close it per request
     const pool = await getSqlPool();
     const roleResult = await pool.request()
       .input('Email', sql.NVarChar(255), email)
       .query(`SELECT Role FROM UserRoles WHERE Email = @Email`);
-    await pool.close();
+
+    const who = {
+      actorEmail: email,
+      actorName : response.account.name || null,
+      ipAddress : audit.clientIp(req),
+    };
 
     if (!roleResult.recordset.length) {
+      await audit.recordSafe(pool, {
+        ...who, module: MODULES.AUTH, action: ACTIONS.LOGIN_DENIED, source: SOURCES.UI,
+        status: STATUS.DENIED, entityType: 'USER', entityId: email,
+        summary: `Sign-in refused: ${email} is not in the system`,
+      });
       return res.status(403).send(`<h2>Access denied</h2><p>${email} is not in the system.</p>`);
     }
 
-    req.session.user = {
-      name : response.account.name,
-      email: email,
-      role : roleResult.recordset[0].Role,
-    };
+    const role = roleResult.recordset[0].Role;
+    req.session.user = { name: response.account.name, email, role };
+
+    await audit.recordSafe(pool, {
+      ...who, actorRole: role, module: MODULES.AUTH, action: ACTIONS.LOGIN, source: SOURCES.UI,
+      entityType: 'USER', entityId: email,
+      summary: `${response.account.name || email} signed in`,
+      details: { sessionId: req.sessionID },
+    });
 
     // Save session explicitly before redirecting
     req.session.save((err) => {
@@ -182,13 +247,26 @@ app.get('/auth/me', async (req, res) => {
       authenticated: true,
       user: req.session.user,
     });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
 // ── POST /auth/logout ─────────────────────────────────────────
-app.post('/auth/logout', (req, res) => {
+app.post('/auth/logout', async (req, res) => {
+  const u = req.session?.user;
+  const sessionId = req.sessionID;
+  if (u) {
+    try {
+      const pool = await getSqlPool();
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.AUTH, action: ACTIONS.LOGOUT, source: SOURCES.UI,
+        entityType: 'USER', entityId: u.email,
+        summary: `${u.name || u.email} signed out`,
+        details: { sessionId },
+      });
+    } catch (err) {
+      console.error('⚠️ logout audit skipped:', err.message);
+    }
+  }
   req.session.destroy();
   res.json({ success: true });
 });
@@ -303,6 +381,12 @@ function findStoreByUrl(productUrl) {
     'vishalperipherals.com': 'vishal',
     'pcstudio.in'          : 'pcstudio',
     'fgtechstore.com'      : 'fgtech',
+    'theitdepot.com'       : 'theitdepot',
+    'computechstore.in'    : 'computechstore',
+    'varietyinfotech.com'  : 'varietyinfotech',
+    'ugreenindia.com'      : 'ugreenindia',
+    'amazon.in'            : 'amazon',
+    'elitehubs.com'        : 'elitehubs',
   };
   for (const [domain, storeName] of Object.entries(domainMap)) {
     if (productUrl.includes(domain)) {
@@ -313,63 +397,72 @@ function findStoreByUrl(productUrl) {
 }
 
 // ── Helper: recalculate RecommendedSP for one SKU ────────────
+// Uses the SAME business variables (brand → category → default) and the SAME
+// shared pricing function as the Basic list, so a row refresh can never
+// disagree with the table. (This used to hardcode 18/7/5.)
 async function recalculateRecommendedSP(pool, skuId) {
-  const GST               = 0.18;
-  const COST_OF_BUSINESS  = 0.07;
-  const MIN_PROFIT_MARGIN = 0.05;
+  const product = await loadInternalProductBySku(pool, skuId);
+  if (!product || product.PP == null) return null;
 
-  const productResult = await pool.request()
-    .input('SKU_ID', sql.NVarChar(100), skuId)
-    .query(`SELECT PP FROM InternalProducts WHERE SKU_ID = @SKU_ID AND PP IS NOT NULL`);
+  const categorySettings = await loadCategorySettings(pool);
+  const summaryMap       = await loadCompetitorSummaryMap(pool, skuId);
+  const row = buildBasicRecommendationRow(product, categorySettings, summaryMap.get(normSku(skuId)));
 
-  if (!productResult.recordset.length) return null;
-
-  const pp = parseFloat(productResult.recordset[0].PP);
-
-  const competitorResult = await pool.request()
-    .input('SKU', sql.NVarChar(100), skuId)
-    .query(`
-      SELECT TOP 1 CompetitorPrice
-      FROM CompetitorPrices
-      WHERE SKU = @SKU
-        AND CompetitorPrice IS NOT NULL
-        AND LOWER(StockStatus) != 'out of stock'
-      ORDER BY CompetitorPrice ASC
-    `);
-
-  if (!competitorResult.recordset.length) return null;
-
-  const lowestCompetitorPrice = parseFloat(competitorResult.recordset[0].CompetitorPrice);
-  const basePrice = parseFloat((pp * (1 + GST + COST_OF_BUSINESS + MIN_PROFIT_MARGIN)).toFixed(2));
-
-  let recommendedSP = basePrice;
-  if (lowestCompetitorPrice > basePrice) {
-    const target = parseFloat((lowestCompetitorPrice * 0.99).toFixed(2));
-    if (target > basePrice) recommendedSP = target;
-  }
-
-  await pool.request()
-    .input('SKU_ID',        sql.NVarChar(100),  skuId)
-    .input('RecommendedSP', sql.Decimal(10, 2), recommendedSP)
-    .query(`
-      UPDATE InternalProducts
-      SET RecommendedSP = @RecommendedSP, RecommendedSPUpdatedAt = GETDATE()
-      WHERE SKU_ID = @SKU_ID
-    `);
-
-  return recommendedSP;
+  await persistRecommendedSP(pool, [row]);
+  return row.RecommendedSP;
 }
 
 
 
 
 // ── Persist live-calculated RecommendedSP for Basic Recommendations ──
-// Runs after computing rows, in chunks, so the variance check on push
-// has a real number to compare against instead of NULL.
+// The push variance check compares against InternalProducts.RecommendedSP,
+// so the stored value must always match what the table shows.
+//
+// This used to UPDATE every row on every page load (~5,500 writes in 14
+// batches, for every user, every time). Now it first reads the currently
+// stored values and only writes the rows whose RecommendedSP actually
+// changed, so a normal page load does zero writes. The stored value ends up
+// exactly the same as before — it just isn't re-written when it is unchanged.
+// RecommendedSPUpdatedAt therefore now means "when the recommendation last
+// changed" instead of "when someone last opened the page".
 async function persistRecommendedSP(pool, rows) {
+  if (!rows || rows.length === 0) return 0;
+
+  // 1. Currently stored values — targeted lookup for a few SKUs, a single
+  //    whole-table read (SKU_ID + RecommendedSP only) for the big list.
+  const stored = new Map();
+  if (rows.length <= 20) {
+    const readReq = pool.request();
+    const params = rows.map((row, idx) => {
+      readReq.input(`s${idx}`, sql.NVarChar(100), row.SKU_ID);
+      return `@s${idx}`;
+    });
+    const cur = await readReq.query(
+      `SELECT SKU_ID, RecommendedSP FROM InternalProducts WHERE SKU_ID IN (${params.join(', ')})`
+    );
+    for (const r of cur.recordset) stored.set(normSku(r.SKU_ID), r.RecommendedSP);
+  } else {
+    const cur = await pool.request().query(`SELECT SKU_ID, RecommendedSP FROM InternalProducts`);
+    for (const r of cur.recordset) stored.set(normSku(r.SKU_ID), r.RecommendedSP);
+  }
+
+  // 2. Keep only rows that are new or changed (null → value, value → null,
+  //    or a different amount; stored column is DECIMAL(10,2)).
+  const changed = rows.filter((row) => {
+    const key = normSku(row.SKU_ID);
+    if (!stored.has(key)) return false;                 // SKU not in InternalProducts — nothing to update
+    const was = stored.get(key);
+    const now = row.RecommendedSP;
+    if (was == null && now == null) return false;
+    if (was == null || now == null) return true;
+    return Math.abs(Number(was) - Number(now)) >= 0.005;
+  });
+
+  // 3. Write only the changed rows, in chunks.
   const CHUNK_SIZE = 400; // stay well under SQL Server's parameter limit
-  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-    const chunk = rows.slice(i, i + CHUNK_SIZE);
+  for (let i = 0; i < changed.length; i += CHUNK_SIZE) {
+    const chunk = changed.slice(i, i + CHUNK_SIZE);
     const request = pool.request();
     const valuesClauses = chunk.map((row, idx) => {
       request.input(`sku${idx}`, sql.NVarChar(100), row.SKU_ID);
@@ -386,6 +479,11 @@ async function persistRecommendedSP(pool, rows) {
     `;
     await request.query(query);
   }
+
+  if (changed.length > 0) {
+    console.log(`💾 persistRecommendedSP — ${changed.length} of ${rows.length} rows changed and written`);
+  }
+  return changed.length;
 }
 
 
@@ -412,7 +510,7 @@ async function getNumericSetting(pool, key, fallback) {
 // ─────────────────────────────────────────────────────────────
 
 // ── GET /api/recommendations ──────────────────────────────────
-app.get('/api/recommendations', async (req, res) => {
+app.get('/api/recommendations', requireAuth, async (req, res) => {
   console.log('RECS ROUTE v2 (brand)');   // temporary
   let pool;
   try {
@@ -426,10 +524,6 @@ app.get('/api/recommendations', async (req, res) => {
         i.RecommendedSP,
         i.Category,
         i.Brand,
-        ROUND(
-          ((i.RecommendedSP - (i.PP * 1.30)) / (i.PP * 1.30)) * 100,
-          2
-        ) AS ExtraProfitPct,
         c.CompetitorPrice,
         c.ProductURL   AS CompetitorURL,
         c.StoreName,
@@ -446,14 +540,40 @@ app.get('/api/recommendations', async (req, res) => {
         AND i.isInStock = 1 AND i.RecommendedSP IS NOT NULL
       ORDER BY i.SKU_ID
     `);
-    console.log(`✅ /api/recommendations — ${result.recordset.length} rows served`);
-    res.json({ success: true, data: result.recordset });
+    // Floor + breakdown come from the shared pricing function (same formula as
+    // everywhere else), so "Extra Profit" = how far the recommended price sits
+    // above the real floor, and the tooltip shows the real percentages.
+    const categorySettings = await loadCategorySettings(pool);
+    const rows = result.recordset.map((r) => {
+      const vars = getBusinessVars(categorySettings, r.Category, r.Brand);
+      const { baseFloor, breakdown } = computeFloor({
+        pp: parseFloat(r.PP), vars, weightKg: getProductWeightKg(r),
+      });
+      return {
+        ...r,
+        BaseFloor     : baseFloor,
+        ExtraProfitPct: baseFloor > 0
+          ? parseFloat((((r.RecommendedSP - baseFloor) / baseFloor) * 100).toFixed(2))
+          : null,
+        GSTPct        : breakdown.gstPct,
+        COBPct        : breakdown.cobPct,
+        MarginPct     : breakdown.marginPct,
+        ShopifyFeePct : breakdown.shopifyFeePct,
+        GatewayPct    : breakdown.paymentGatewayPct,
+        PackingCost   : breakdown.packingCost,
+        ShippingCost  : breakdown.shippingCost,
+        WeightKg      : breakdown.weightKg,
+      };
+    });
+
+    const scope = await getUserScope(req);
+    const visibleRows = scope.filterRows(rows);
+    console.log(`✅ /api/recommendations — ${visibleRows.length} rows served`);
+    res.json({ success: true, data: visibleRows });
   } catch (err) {
     console.error('❌ API error:', err.message, '| line:', err.lineNumber);
     console.error('❌ API error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -546,101 +666,254 @@ app.get('/api/recommendations', async (req, res) => {
 
 
 
+const normSku = (v) => String(v || '').trim().toUpperCase();
+
+// ── Competitor summary per SKU (for the Basic table) ─────────────────
+// "Matched" = the SKU has at least one row in CompetitorPrices (SKU match
+// only — no other condition). One query for all SKUs, or for one SKU.
+// Returns Map(normalisedSKU → { storeCount, lowestPrice, storeName, stockStatus })
+// lowestPrice / storeName / stockStatus describe the lowest IN-STOCK
+// competitor; they are null when the SKU is matched but every store is
+// out of stock (the row is still "matched").
+async function loadCompetitorSummaryMap(pool, skuId = null) {
+  const request = pool.request();
+  let where = '';
+  if (skuId) {
+    request.input('SKU', sql.NVarChar(100), skuId);
+    where = 'WHERE SKU = @SKU';
+  }
+  const result = await request.query(`
+    WITH ranked AS (
+      SELECT SKU, CompetitorPrice, StoreName, StockStatus,
+        COUNT(*) OVER (PARTITION BY SKU) AS StoreCount,
+        ROW_NUMBER() OVER (
+          PARTITION BY SKU
+          ORDER BY
+            CASE WHEN CompetitorPrice IS NOT NULL
+                  AND StockStatus IS NOT NULL
+                  AND LOWER(StockStatus) <> 'out of stock' THEN 0 ELSE 1 END,
+            CompetitorPrice ASC
+        ) AS rn
+      FROM CompetitorPrices
+      ${where}
+    )
+    SELECT SKU, CompetitorPrice, StoreName, StockStatus, StoreCount
+    FROM ranked
+    WHERE rn = 1
+  `);
+
+  const map = new Map();
+  for (const r of result.recordset) {
+    const inStock = r.CompetitorPrice != null
+      && r.StockStatus != null
+      && String(r.StockStatus).toLowerCase().trim() !== 'out of stock';
+    map.set(normSku(r.SKU), {
+      storeCount : Number(r.StoreCount) || 0,
+      lowestPrice: inStock ? parseFloat(r.CompetitorPrice) : null,
+      storeName  : inStock ? r.StoreName : null,
+      stockStatus: inStock ? r.StockStatus : null,
+    });
+  }
+  return map;
+}
+
+// ── Build ONE Basic Recommendations row ───────────────────────
+// Shared by the list endpoint, the single-row endpoint, the row Refresh and
+// recalculateRecommendedSP so every path produces the same shape and math.
+// `competitor` is optional (from loadCompetitorSummaryMap): matched SKUs
+// get the competitor-aware recommendation, unmatched ones the plain floor.
+function buildBasicRecommendationRow(product, categorySettings, competitor = null) {
+  const base = {
+    SKU_ID   : product.SKU_ID,
+    Title    : product.Title,
+    Category : product.Category,
+    Brand    : product.Brand,
+    isActive : product.isActive,
+    isInStock: product.isInStock,
+    SP       : product.SP != null ? parseFloat(product.SP) : null,
+    // Competitor info (display only — empty when the SKU is not matched)
+    HasCompetitor        : !!competitor,
+    CompetitorCount      : competitor ? competitor.storeCount : 0,
+    CompetitorPrice      : competitor ? competitor.lowestPrice : null,
+    StoreName            : competitor ? competitor.storeName : null,
+    CompetitorStockStatus: competitor ? competitor.stockStatus : null,
+  };
+
+  // No PP yet (bill not received / never set) — can't compute a
+  // RecommendedSP. Still show the row (and its competitor prices) so the
+  // user can set the PP from it.
+  if (product.PP == null) {
+    return {
+      ...base,
+      PP             : null,
+      PPSource       : null,
+      RecommendedSP  : null,
+      BaseFloor      : null,
+      PricingStrategy: null,
+      ExtraProfitPct : null,
+      GSTPct         : null,
+      COBPct         : null,
+      MarginPct      : null,
+      ShopifyFeePct  : null,
+      GatewayPct     : null,
+      PackingCost    : null,
+      ShippingCost   : null,
+      WeightKg       : null,
+    };
+  }
+
+  const { effectivePP, source } = resolveEffectivePP(product);
+  const vars = getBusinessVars(categorySettings, product.Category, product.Brand);
+
+  const { recommendedSP, baseFloor, pricingStrategy, breakdown } = computeRecommendedSP({
+    pp: effectivePP,
+    vars,                                   // GST / COB / margin + global costs
+    lowestCompetitorPrice: competitor ? competitor.lowestPrice : null,
+    weightKg: getProductWeightKg(product),  // null until the weight view is wired in
+  });
+
+  return {
+    ...base,
+    PP             : effectivePP,
+    PPSource       : source,
+    RecommendedSP  : recommendedSP,
+    BaseFloor      : baseFloor,
+    PricingStrategy: pricingStrategy,
+    ExtraProfitPct : baseFloor > 0
+      ? parseFloat((((recommendedSP - baseFloor) / baseFloor) * 100).toFixed(2))
+      : null,
+    // Breakdown shown in the Recommended SP tooltip
+    GSTPct         : breakdown.gstPct,
+    COBPct         : breakdown.cobPct,
+    MarginPct      : breakdown.marginPct,
+    ShopifyFeePct  : breakdown.shopifyFeePct,
+    GatewayPct     : breakdown.paymentGatewayPct,
+    PackingCost    : breakdown.packingCost,
+    ShippingCost   : breakdown.shippingCost,   // null = no weight data yet
+    WeightKg       : breakdown.weightKg,
+  };
+}
+
 // ── GET /api/internal-recommendations ─────────────────────────
-// Internal-data-only RecommendedSP — no competitor matching at all.
-// Now shows the WHOLE InternalProducts table (active or inactive, PP
-// available or not — same spirit as Purchase Price Update), MINUS any
-// SKU that's eligible for the Competitor Based table (that table has
-// priority — a SKU should never appear in both).
-// Computed live on every request, and persisted to SQL so the
-// variance check on push has a real value to compare against.
+// THE recommendations table: ACTIVE + IN-STOCK products (PP may or may not be
+// set — rows without PP are listed so the PP can be set from the row).
+// Every row also carries its competitor summary when the SKU is matched with
+// any competitor (SKU match only). Matched rows get the competitor-aware
+// Recommended SP (1% below the lowest in-stock competitor, never below the
+// floor); unmatched rows get the plain floor.
+// Computed live on every request from the current CompetitorPrices + PP + SP,
+// and the result is saved to SQL (only rows that changed) so the variance
+// check on push has a real value to compare against.
+//
+// Speed: the independent queries run in parallel, the response is gzip'd
+// (it is several MB of JSON for 5,000+ rows), and saving RecommendedSP to SQL
+// happens AFTER the response is sent so the user never waits for it.
+// Per-stage timings are logged ("⏱") to show where any remaining time goes.
+const _gzip = require('util').promisify(require('zlib').gzip);
+
 app.get('/api/internal-recommendations', requireAuth, async (req, res) => {
+  const t0 = Date.now();
+  const timings = {};
+  const timed = async (label, promise) => {
+    const s = Date.now();
+    const value = await promise;
+    timings[label] = Date.now() - s;
+    return value;
+  };
+
   let pool;
   try {
-    pool = await getSqlPool();
+    pool = await timed('pool', getSqlPool());
+
+    // These four don't depend on each other — run them together.
+    const [categorySettings, internalProducts, competitorMap, scope] = await Promise.all([
+      timed('settings',    loadCategorySettings(pool)),
+      timed('products',    loadActiveInStockInternalProducts(pool)),
+      timed('competitors', loadCompetitorSummaryMap(pool)),
+      timed('scope',       getUserScope(req)),
+    ]);
+
+    const tBuild = Date.now();
+    const rows = internalProducts.map(product =>
+      buildBasicRecommendationRow(product, categorySettings, competitorMap.get(normSku(product.SKU_ID)))
+    );
+    timings.build = Date.now() - tBuild;
+
+    const visibleRows = scope.filterRows(rows);
+    const matchedCount = rows.filter(r => r.HasCompetitor).length;
+
+    // Send (gzip'd when the browser accepts it).
+    const tSend = Date.now();
+    const payload = JSON.stringify({ success: true, data: visibleRows });
+    if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      const zipped = await _gzip(payload);
+      res.set({
+        'Content-Type'    : 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Vary'            : 'Accept-Encoding',
+      });
+      res.send(zipped);
+    } else {
+      res.type('application/json').send(payload);
+    }
+    timings.send = Date.now() - tSend;
+
+    console.log(
+      `✅ /api/internal-recommendations — ${visibleRows.length} rows served (${rows.length} active + in-stock products, ${matchedCount} competitor-matched) ` +
+      `⏱ total ${Date.now() - t0}ms | ` +
+      Object.entries(timings).map(([k, v]) => `${k} ${v}ms`).join(', ') +
+      ` | ${(payload.length / 1024 / 1024).toFixed(1)} MB raw`
+    );
+
+    // After the response: save changed RecommendedSP values (non-fatal).
+    persistRecommendedSP(pool, rows).catch((persistErr) => {
+      console.error('⚠️ Failed to persist RecommendedSP (non-fatal):', persistErr.message);
+    });
+  } catch (err) {
+    console.error('❌ /api/internal-recommendations error:', err.message);
+    if (!res.headersSent) res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── GET /api/internal-recommendations/:sku ────────────────────
+// Recalculates ONE row of Basic Recommendations (used right after a PP is
+// set / edited from the table). Only this SKU is read, computed and persisted
+// — nothing else is touched. Persisting matters: the push variance check
+// compares against InternalProducts.RecommendedSP.
+app.get('/api/internal-recommendations/:sku', requireAuth, async (req, res) => {
+  const skuId = String(req.params.sku || '').trim();
+  try {
+    if (!skuId) {
+      return res.status(400).json({ success: false, error: 'sku is required' });
+    }
+    const pool = await getSqlPool();
+
+    const product = await loadInternalProductBySku(pool, skuId);
+    if (!product) {
+      return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
+    }
+
+    // Same category/brand visibility rule as the list endpoint
+    const scope = await getUserScope(req);
+    if (scope.filterRows([product]).length === 0) {
+      return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+    }
 
     const categorySettings = await loadCategorySettings(pool);
-    // Basic Recommendations now shows the WHOLE InternalProducts table —
-    // active or inactive, PP available or not — same spirit as Purchase
-    // Price Update. loadInternalProducts() (PP/active/in-stock filtered)
-    // stays reserved for the Competitor Based engine.
-    const internalProducts = await loadAllInternalProducts(pool);
+    const competitorMap    = await loadCompetitorSummaryMap(pool, skuId);
+    const row = buildBasicRecommendationRow(product, categorySettings, competitorMap.get(normSku(skuId)));
 
-    // Fetch the set of SKUs that qualify for Competitor Based Recommendation —
-    // same match condition used in /api/recommendations (valid competitor price,
-    // competitor not out of stock). Basic Recommendations must exclude these.
-    const competitorMatchResult = await pool.request().query(`
-      SELECT DISTINCT SKU
-      FROM CompetitorPrices
-      WHERE CompetitorPrice IS NOT NULL
-        AND LOWER(StockStatus) != 'out of stock'
-    `);
-    const competitorMatchedSkus = new Set(
-      competitorMatchResult.recordset.map(r => (r.SKU || '').trim().toUpperCase())
-    );
-
-    const eligibleProducts = internalProducts.filter(
-      product => !competitorMatchedSkus.has((product.SKU_ID || '').trim().toUpperCase())
-    );
-
-    const rows = eligibleProducts.map(product => {
-      // No PP yet (bill not received / never set) — can't compute a
-      // RecommendedSP. Still show the row (that's the whole point of this
-      // change), just with the price fields null instead of crashing.
-      if (product.PP == null) {
-        return {
-          SKU_ID       : product.SKU_ID,
-          Title        : product.Title,
-          Category     : product.Category,
-          Brand        : product.Brand,
-          isActive     : product.isActive,
-          isInStock    : product.isInStock,
-          PP           : null,
-          PPSource     : null,
-          SP           : product.SP != null ? parseFloat(product.SP) : null,
-          RecommendedSP: null,
-          GSTPct       : null,
-          COBPct       : null,
-          MarginPct    : null,
-        };
-      }
-
-      const { effectivePP, source } = resolveEffectivePP(product);
-      const { gst, costOfBusiness, profitMargin } = getBusinessVars(categorySettings, product.Category);
-      const multiplier     = 1 + gst + costOfBusiness + profitMargin;
-      const recommendedSP  = parseFloat((effectivePP * multiplier).toFixed(2));
-
-      return {
-        SKU_ID       : product.SKU_ID,
-        Title        : product.Title,
-        Category     : product.Category,
-        Brand        : product.Brand,
-        isActive     : product.isActive,
-        isInStock    : product.isInStock,
-        PP           : effectivePP,
-        PPSource     : source,
-        SP           : product.SP != null ? parseFloat(product.SP) : null,
-        RecommendedSP: recommendedSP,
-        GSTPct       : parseFloat((gst * 100).toFixed(2)),
-        COBPct       : parseFloat((costOfBusiness * 100).toFixed(2)),
-        MarginPct    : parseFloat((profitMargin * 100).toFixed(2)),
-      };
-    });
-
-    // Persist so the variance check on push has a real value to compare against.
     try {
-      await persistRecommendedSP(pool, rows);
+      await persistRecommendedSP(pool, [row]);
     } catch (persistErr) {
       console.error('⚠️ Failed to persist RecommendedSP (non-fatal):', persistErr.message);
     }
 
-    console.log(`✅ /api/internal-recommendations — ${rows.length} eligible internal products (excluded ${competitorMatchedSkus.size} competitor-matched SKUs)`);
-    res.json({ success: true, data: rows });
+    console.log(`✅ /api/internal-recommendations/${skuId} — PP=${row.PP} RecommendedSP=${row.RecommendedSP}`);
+    res.json({ success: true, data: row });
   } catch (err) {
-    console.error('❌ /api/internal-recommendations error:', err.message);
-    res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
+    console.error(`❌ /api/internal-recommendations/${skuId} error:`, err.message);
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 });
 
@@ -659,7 +932,7 @@ app.get('/api/internal-recommendations', requireAuth, async (req, res) => {
 
 
 // ── POST /api/refresh-product ─────────────────────────────────
-app.post('/api/refresh-product', async (req, res) => {
+app.post('/api/refresh-product', requireAuth, requireWriteAccess, async (req, res) => {
   const { competitorUrl, skuId } = req.body;
   if (!competitorUrl || !skuId) {
     return res.status(400).json({ success: false, error: 'Both competitorUrl and skuId are required' });
@@ -677,6 +950,15 @@ app.post('/api/refresh-product', async (req, res) => {
 
   let pool;
   try {
+    // Role-based scope: check BEFORE spending a scrape on a SKU the user can't touch
+    const scope = await getUserScope(req);
+    if (!scope.unrestricted) {
+      const scopePool = await getSqlPool();
+      const { denied } = await partitionSkus(scopePool, scope, [skuId]);
+      if (denied.length) {
+        return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+      }
+    }
     console.log(`   Scraping: ${competitorUrl}`);
     const product = await scrapeProduct(store, competitorUrl);
     if (!product || !product.name) {
@@ -692,7 +974,7 @@ app.post('/api/refresh-product', async (req, res) => {
     pool = await getSqlPool();
     const newRecommendedSP = await recalculateRecommendedSP(pool, skuId);
 
-    const refreshedBy = req.headers['x-user-email'] || 'manual';
+    const refreshedBy = req.session?.user?.email || req.headers['x-user-email'] || 'manual';
     const refreshedAt = new Date().toISOString();
 
     await pool.request()
@@ -707,6 +989,12 @@ app.post('/api/refresh-product', async (req, res) => {
       `);
 
     console.log(`   ✅ Done — RecommendedSP: ₹${newRecommendedSP} | RefreshedBy: ${refreshedBy}`);
+    await audit.recordSafe(pool, {
+      ...audit.actorFromReq(req), module: MODULES.SCRAPER, action: ACTIONS.REFRESH, source: SOURCES.UI,
+      entityType: 'SKU', entityId: skuId, fieldName: 'RecommendedSP', newValue: newRecommendedSP,
+      summary: `Manual refresh of ${skuId} from ${store.name}: competitor price ${upserted.CompetitorPrice ?? 'n/a'}, recommended SP ${newRecommendedSP ?? 'n/a'}`,
+      details: { competitorUrl, store: store.name, competitorPrice: upserted.CompetitorPrice ?? null },
+    });
     res.json({
       success: true, skuId, storeName: store.name, productName: product.name,
       newCompetitorPrice: upserted.CompetitorPrice, newRecommendedSP, refreshedAt, refreshedBy,
@@ -714,35 +1002,149 @@ app.post('/api/refresh-product', async (req, res) => {
   } catch (err) {
     console.error(`❌ Manual refresh failed: ${err.message}`);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
+  }
+});
+
+
+// ── POST /api/refresh-sku-competitors ─────────────────────────
+// Basic table row Refresh: re-scrapes EVERY stored competitor URL for one
+// SKU (only SKUs that are already matched have URLs), upserts them, and
+// returns the freshly recalculated Basic row. Scrapes go through the shared
+// process-wide limiter so they can never exceed SCRAPE_CONCURRENCY together
+// with any running category scrape.
+app.post('/api/refresh-sku-competitors', requireAuth, requireWriteAccess, async (req, res) => {
+  const skuId = String(req.body?.skuId || '').trim();
+  if (!skuId) {
+    return res.status(400).json({ success: false, error: 'skuId is required' });
+  }
+  console.log(`\n🔄 Refresh all competitors: SKU=${skuId}`);
+
+  try {
+    const pool = await getSqlPool();
+
+    const scope = await getUserScope(req);
+    if (!scope.unrestricted) {
+      const { denied } = await partitionSkus(pool, scope, [skuId]);
+      if (denied.length) {
+        return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+      }
+    }
+
+    const urlRows = await pool.request()
+      .input('SKU', sql.NVarChar(100), skuId)
+      .query(`SELECT StoreName, ProductURL FROM CompetitorPrices WHERE SKU = @SKU AND ProductURL IS NOT NULL`);
+
+    if (!urlRows.recordset.length) {
+      return res.status(404).json({ success: false, error: 'No competitor URLs stored for this SKU' });
+    }
+
+    const limit = getGlobalScrapeLimiter(parseInt(process.env.SCRAPE_CONCURRENCY || '5', 10));
+
+    const results = await Promise.all(urlRows.recordset.map(r => limit(async () => {
+      const store = findStoreByUrl(r.ProductURL);
+      if (!store) return { store: r.StoreName, ok: false, error: 'Unknown store URL' };
+      try {
+        const product = await scrapeProduct(store, r.ProductURL);
+        if (!product || !product.name) return { store: store.name, ok: false, error: 'No product data found' };
+        const upserted = await upsertOneProduct(product);
+        if (!upserted) return { store: store.name, ok: false, error: 'SKU could not be mapped' };
+        return { store: store.name, ok: true, price: upserted.CompetitorPrice ?? null };
+      } catch (e) {
+        return { store: store.name, ok: false, error: e.message };
+      }
+    })));
+
+    const okCount = results.filter(r => r.ok).length;
+    if (okCount === 0) {
+      return res.status(422).json({ success: false, error: 'Could not refresh any store', results });
+    }
+
+    // Fresh row (competitor summary + recommended SP) after the upserts
+    const product = await loadInternalProductBySku(pool, skuId);
+    if (!product) {
+      return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
+    }
+    const categorySettings = await loadCategorySettings(pool);
+    const competitorMap    = await loadCompetitorSummaryMap(pool, skuId);
+    const row = buildBasicRecommendationRow(product, categorySettings, competitorMap.get(normSku(skuId)));
+    try {
+      await persistRecommendedSP(pool, [row]);
+    } catch (persistErr) {
+      console.error('⚠️ Failed to persist RecommendedSP (non-fatal):', persistErr.message);
+    }
+
+    const refreshedBy = req.session?.user?.email || req.headers['x-user-email'] || 'manual';
+    const refreshedAt = new Date().toISOString();
+    await pool.request()
+      .input('SKU_ID',              sql.NVarChar(100), skuId)
+      .input('LastManualRefreshAt', sql.NVarChar(50),  refreshedAt)
+      .input('LastManualRefreshBy', sql.NVarChar(100), refreshedBy)
+      .query(`
+        UPDATE InternalProducts
+        SET LastManualRefreshAt = @LastManualRefreshAt,
+            LastManualRefreshBy = @LastManualRefreshBy
+        WHERE SKU_ID = @SKU_ID
+      `);
+
+    await audit.recordSafe(pool, {
+      ...audit.actorFromReq(req), module: MODULES.SCRAPER, action: ACTIONS.REFRESH, source: SOURCES.UI,
+      entityType: 'SKU', entityId: skuId, fieldName: 'RecommendedSP', newValue: row.RecommendedSP,
+      summary: `Manual refresh of ${skuId} from ${okCount}/${results.length} competitor stores: recommended SP ${row.RecommendedSP ?? 'n/a'}`,
+      details: { results },
+    });
+
+    res.json({
+      success: true, skuId, row, results, refreshedAt, refreshedBy,
+      message: `${okCount} of ${results.length} stores updated`,
+    });
+  } catch (err) {
+    console.error(`❌ Refresh all competitors failed: ${err.message}`);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
 
 // ── GET /api/competitor-details/:skuId ───────────────────────
-app.get('/api/competitor-details/:skuId', async (req, res) => {
+app.get('/api/competitor-details/:skuId', requireAuth, async (req, res) => {
   const { skuId } = req.params;
   if (!skuId) return res.status(400).json({ success: false, error: 'skuId is required' });
 
   let pool;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
-      .input('SKU', sql.NVarChar(100), skuId)
-      .query(`
-        SELECT TOP 4 CompetitorPrice, ProductURL, StoreName, StockStatus
+    const scope = await getUserScope(req);
+    const { denied } = await partitionSkus(pool, scope, [skuId]);
+    if (denied.length) {
+      return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+    }
+    // ?all=1 (Basic table): every matched store, in-stock first (cheapest
+    // first), out-of-stock last, no 4-row cap. Default (Intelligence table):
+    // unchanged — top 4 cheapest in-stock stores.
+    const showAll = req.query.all === '1' || req.query.all === 'true';
+    const query = showAll
+      ? `
+        SELECT CompetitorPrice, ProductURL, StoreName, StockStatus, ScrapedAt
+        FROM CompetitorPrices
+        WHERE SKU = @SKU
+        ORDER BY
+          CASE WHEN CompetitorPrice IS NOT NULL AND StockStatus IS NOT NULL
+                AND LOWER(StockStatus) <> 'out of stock' THEN 0 ELSE 1 END,
+          CompetitorPrice ASC
+      `
+      : `
+        SELECT TOP 4 CompetitorPrice, ProductURL, StoreName, StockStatus, ScrapedAt
         FROM CompetitorPrices
         WHERE SKU = @SKU AND CompetitorPrice IS NOT NULL
           AND LOWER(StockStatus) != 'out of stock'
         ORDER BY CompetitorPrice ASC
-      `);
+      `;
+    const result = await pool.request()
+      .input('SKU', sql.NVarChar(100), skuId)
+      .query(query);
     res.json({ success: true, data: result.recordset });
   } catch (err) {
     console.error(`❌ /api/competitor-details/${skuId}:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -768,16 +1170,17 @@ app.get('/api/pp-products', requireAuth, async (req, res) => {
           ELSE 'bill'
         END AS PPSource
       FROM InternalProducts
-      WHERE isActive = 1
       ORDER BY Category, Title
     `);
-    console.log(`✅ /api/pp-products — ${result.recordset.length} rows`);
-    res.json({ success: true, data: result.recordset });
+    // ^ ALL products — active or inactive, in stock or out of stock.
+    //   The Active / Stock filters live in the UI (default: show everything).
+    const scope = await getUserScope(req);
+    const visibleRows = scope.filterRows(result.recordset);
+    console.log(`✅ /api/pp-products — ${visibleRows.length} rows`);
+    res.json({ success: true, data: visibleRows });
   } catch (err) {
     console.error('❌ /api/pp-products error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -785,7 +1188,7 @@ app.get('/api/pp-products', requireAuth, async (req, res) => {
 
 
 // ── PATCH /api/update-pp ──────────────────────────────────────
-app.patch('/api/update-pp', requireAuth, async (req, res) => {
+app.patch('/api/update-pp', requireAuth, requireWriteAccess, async (req, res) => {
   const { skuId, newPP } = req.body;
   if (!skuId || newPP == null) {
     return res.status(400).json({ success: false, error: 'skuId and newPP are required' });
@@ -797,9 +1200,34 @@ app.patch('/api/update-pp', requireAuth, async (req, res) => {
 
   const updatedBy = req.session?.user?.email || 'unknown';
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
+    const scope = await getUserScope(req);
+    const { denied } = await partitionSkus(pool, scope, [skuId]);
+    if (denied.length) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.PURCHASE_PRICE, action: ACTIONS.UPDATE, source: SOURCES.UI,
+        status: STATUS.DENIED, entityType: 'SKU', entityId: skuId, fieldName: 'PP', newValue: parsedPP,
+        summary: `Blocked: tried to set PP of ${skuId} to ${parsedPP} (not assigned to this category/brand)`,
+      });
+      return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+    }
+
+    // Change + audit row commit together (or not at all)
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const before = await tx.request()
+      .input('SKU_ID', sql.NVarChar(100), skuId)
+      .query(`SELECT PP, Category, Brand FROM InternalProducts WHERE SKU_ID = @SKU_ID`);
+    if (!before.recordset.length) {
+      await tx.rollback(); tx = null;
+      return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
+    }
+    const old = before.recordset[0];
+
+    const result = await tx.request()
       .input('SKU_ID',             sql.NVarChar(100),  skuId)
       .input('PP',                 sql.Decimal(10, 2), parsedPP)
       .input('ManualPP_UpdatedBy', sql.NVarChar(150),  updatedBy)
@@ -812,16 +1240,20 @@ app.patch('/api/update-pp', requireAuth, async (req, res) => {
         FROM InternalProducts WHERE SKU_ID = @SKU_ID;
       `);
 
-    if (!result.recordset.length) {
-      return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
-    }
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.PURCHASE_PRICE, action: ACTIONS.UPDATE, source: SOURCES.UI,
+      entityType: 'SKU', entityId: skuId, category: old.Category, brand: old.Brand,
+      fieldName: 'PP', oldValue: old.PP, newValue: parsedPP,
+      summary: `PP of ${skuId} changed from ${old.PP ?? 'none'} to ${parsedPP}`,
+    });
+    await tx.commit(); tx = null;
+
     console.log(`✅ PP updated: SKU=${skuId} | PP=₹${parsedPP} | By=${updatedBy}`);
     res.json({ success: true, data: result.recordset[0] });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error(`❌ /api/update-pp error for ${skuId}:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -854,6 +1286,7 @@ app.get('/api/pp-template-csv', requireAuth, async (req, res) => {
 app.get('/api/insights', requireAuth, async (req, res) => {
   try {
     const pool = await getSqlPool();
+    const scope = await getUserScope(req);
     const { category, brand, alertType, search, days, sortBy, page, pageSize, minThreshold, skipRecompute, refresh } = req.query;
     const result = await getInsights(pool, {
       category: category || null,
@@ -867,6 +1300,7 @@ app.get('/api/insights', requireAuth, async (req, res) => {
       minThresholdPct: minThreshold != null ? parseFloat(minThreshold) : null,
       skipRecompute: skipRecompute === 'true',
       forceRecompute: refresh === 'true',
+      scope,
     });
     res.json({ success: true, ...result });
   } catch (err) {
@@ -881,7 +1315,8 @@ app.get('/api/insights', requireAuth, async (req, res) => {
 app.get('/api/insights/counts', requireAuth, async (req, res) => {
   try {
     const pool = await getSqlPool();
-    const counts = await getInsightCounts(pool, { days: req.query.days || null });
+    const scope = await getUserScope(req);
+    const counts = await getInsightCounts(pool, { days: req.query.days || null, scope });
     res.json({ success: true, ...counts });
   } catch (err) {
     console.error('❌ /api/insights/counts error:', err.message);
@@ -899,7 +1334,9 @@ app.get('/api/insights/export.csv', requireAuth, async (req, res) => {
   }
   try {
     const pool = await getSqlPool();
+    const scope = await getUserScope(req);
     const exportData = await getInsightsExport(pool, {
+      scope,
       alertType,
       category: category || null,
       brand: brand || null,
@@ -945,12 +1382,17 @@ app.get('/api/insights/take-action/:skuId', requireAuth, async (req, res) => {
 
     const productResult = await pool.request()
       .input('SKU_ID', sql.NVarChar(100), skuId)
-      .query(`SELECT SKU_ID, Title, Category, PP, SP FROM InternalProducts WHERE SKU_ID = @SKU_ID`);
+      .query(`SELECT SKU_ID, Title, Category, Brand, PP, SP FROM InternalProducts WHERE SKU_ID = @SKU_ID`);
 
     if (!productResult.recordset.length) {
       return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
     }
     const product = productResult.recordset[0];
+
+    const scope = await getUserScope(req);
+    if (!scope.allows(product.Category, product.Brand)) {
+      return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
+    }
 
     const competitorResult = await pool.request()
       .input('SKU_ID', sql.NVarChar(100), skuId)
@@ -970,23 +1412,27 @@ app.get('/api/insights/take-action/:skuId', requireAuth, async (req, res) => {
 
     if (product.PP != null) {
       const categorySettings = await loadCategorySettings(pool);
-      const { gst, costOfBusiness, profitMargin } = getBusinessVars(categorySettings, product.Category);
+      const vars = getBusinessVars(categorySettings, product.Category, product.Brand);
+
+      // Same shared formula as every other table (with or without a competitor).
+      const calc = computeRecommendedSP({
+        pp: parseFloat(product.PP),
+        vars,
+        lowestCompetitorPrice: lowestCompetitorPrice != null ? parseFloat(lowestCompetitorPrice) : null,
+        weightKg: getProductWeightKg(product),
+      });
+      recommendedSP = calc.recommendedSP;
 
       pricingBreakdown = {
-        gstPct: Math.round(gst * 10000) / 100,
-        costOfBusinessPct: Math.round(costOfBusiness * 10000) / 100,
-        profitMarginPct: Math.round(profitMargin * 10000) / 100,
+        gstPct            : calc.breakdown.gstPct,
+        costOfBusinessPct : calc.breakdown.cobPct,
+        profitMarginPct   : calc.breakdown.marginPct,
+        shopifyFeePct     : calc.breakdown.shopifyFeePct,
+        paymentGatewayPct : calc.breakdown.paymentGatewayPct,
+        packingCost       : calc.breakdown.packingCost,
+        shippingCost      : calc.breakdown.shippingCost,   // null = no weight data yet
+        weightKg          : calc.breakdown.weightKg,
       };
-
-      if (lowestCompetitorPrice != null) {
-        const { recommendedSP: sp } = calculateRecommendedPrice(
-          parseFloat(product.PP), parseFloat(lowestCompetitorPrice), gst, costOfBusiness, profitMargin
-        );
-        recommendedSP = sp;
-      } else {
-        const multiplier = 1 + gst + costOfBusiness + profitMargin;
-        recommendedSP = Math.round(parseFloat(product.PP) * multiplier);
-      }
 
       // Keep InternalProducts.RecommendedSP in sync with what this modal shows,
       // so the variance check on push compares against the same number.
@@ -1016,8 +1462,6 @@ app.get('/api/insights/take-action/:skuId', requireAuth, async (req, res) => {
   } catch (err) {
     console.error(`❌ /api/insights/take-action/${skuId} error:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1037,14 +1481,46 @@ app.get('/api/insights/take-action/:skuId', requireAuth, async (req, res) => {
 
 
 
-app.post('/api/insights/dismiss-bulk', requireAuth, async (req, res) => {
+app.post('/api/insights/dismiss-bulk', requireAuth, requireWriteAccess, async (req, res) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ success: false, error: 'ids must be a non-empty array' });
     }
     const pool = await getSqlPool();
-    const dismissedIds = await bulkDismissInsights(pool, ids, req.user?.email || 'unknown');
+    const scope = await getUserScope(req);
+
+    // State BEFORE the dismiss (see single-dismiss route)
+    const numericIds = ids.map(Number).filter(Number.isInteger);
+    const beforeRes = await pool.request()
+      .input('Ids', sql.NVarChar(sql.MAX), JSON.stringify(numericIds))
+      .query(`SELECT Id, SKU_ID, AlertType, Category, Status, DismissedBy, DismissedAt
+              FROM InsightAlerts WHERE Id IN (SELECT CAST(value AS INT) FROM OPENJSON(@Ids))`);
+    const beforeById = new Map(beforeRes.recordset.map(r => [r.Id, r]));
+
+    const dismissedIds = await bulkDismissInsights(pool, ids, req.session?.user?.email || req.user?.email || 'unknown', scope);
+
+    if (dismissedIds.length) {
+      const actor = audit.actorFromReq(req);
+      const batchId = uuidv4();
+      const events = dismissedIds.map(aid => {
+        const b = beforeById.get(aid) || {};
+        return {
+          ...actor, module: MODULES.INSIGHTS, action: ACTIONS.DISMISS, source: SOURCES.UI,
+          entityType: 'ALERT', entityId: b.SKU_ID, category: b.Category,
+          fieldName: 'Status', oldValue: b.Status, newValue: 'dismissed',
+          summary: `Dismissed ${b.AlertType || 'alert'} for ${b.SKU_ID || aid}`,
+          batchId, details: { alertId: aid, alertType: b.AlertType, previouslyDismissedBy: b.DismissedBy || null, previouslyDismissedAt: b.DismissedAt || null },
+        };
+      });
+      events.unshift({
+        ...actor, module: MODULES.INSIGHTS, action: ACTIONS.BULK_DISMISS, source: SOURCES.UI,
+        entityType: 'BATCH', entityId: `${dismissedIds.length} alerts`, batchId,
+        summary: `Dismissed ${dismissedIds.length} insight alert${dismissedIds.length === 1 ? '' : 's'}${ids.length !== dismissedIds.length ? ` (${ids.length - dismissedIds.length} skipped)` : ''}`,
+        details: { requested: ids.length, dismissed: dismissedIds.length },
+      });
+      await audit.recordSafe(pool, events);
+    }
     res.json({ success: true, data: dismissedIds });
   } catch (err) {
     console.error('❌ /api/insights/dismiss-bulk error:', err.message);
@@ -1056,15 +1532,33 @@ app.post('/api/insights/dismiss-bulk', requireAuth, async (req, res) => {
 
 
 // ── POST /api/insights/:id/dismiss ──────────────────────────────
-app.post('/api/insights/:id/dismiss', requireAuth, async (req, res) => {
+app.post('/api/insights/:id/dismiss', requireAuth, requireWriteAccess, async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) return res.status(400).json({ success: false, error: 'Invalid alert id' });
   const dismissedBy = req.session?.user?.email || 'unknown';
   let pool;
   try {
     pool = await getSqlPool();
-    const updated = await dismissInsight(pool, id, dismissedBy);
+    const scope = await getUserScope(req);
+
+    // State BEFORE the dismiss — dismissing overwrites DismissedBy/At for everyone, so keep the history here
+    const before = await pool.request().input('Id', sql.Int, id).query(
+      `SELECT Status, DismissedBy, DismissedAt, Category FROM InsightAlerts WHERE Id = @Id`);
+    const prev = before.recordset[0] || {};
+
+    const updated = await dismissInsight(pool, id, dismissedBy, scope);
     if (!updated) return res.status(404).json({ success: false, error: 'Alert not found' });
+
+    await audit.recordSafe(pool, {
+      ...audit.actorFromReq(req), module: MODULES.INSIGHTS, action: ACTIONS.DISMISS, source: SOURCES.UI,
+      entityType: 'ALERT', entityId: updated.SKU_ID, category: prev.Category,
+      fieldName: 'Status', oldValue: prev.Status, newValue: updated.Status,
+      summary: `Dismissed ${updated.AlertType} alert for ${updated.SKU_ID}`,
+      details: {
+        alertId: id, alertType: updated.AlertType,
+        previouslyDismissedBy: prev.DismissedBy || null, previouslyDismissedAt: prev.DismissedAt || null,
+      },
+    });
     res.json({ success: true, data: updated });
   } catch (err) {
     console.error('❌ /api/insights/:id/dismiss error:', err.message);
@@ -1121,11 +1615,17 @@ app.post('/api/validate-skus', requireAuth, async (req, res) => {
       foundMap.set(row.SKU_ID.toLowerCase(), row.PP != null ? parseFloat(row.PP) : null);
     }
 
+    // Role-based scope: SKUs outside the user's category/brand are treated as
+    // "not found" (so the existing upload preview handles them, and nothing is revealed).
+    const scope = await getUserScope(req);
+    const { allowed: inScope } = await partitionSkus(pool, scope, [...foundMap.keys()]);
+    const inScopeSet = new Set(inScope.map(k => k.toLowerCase()));
+
     const valid    = [];
     const notFound = [];
 
     for (const sku of skus) {
-      if (foundMap.has(sku.toLowerCase())) {
+      if (foundMap.has(sku.toLowerCase()) && inScopeSet.has(sku.toLowerCase())) {
         valid.push({ sku, currentPP: foundMap.get(sku.toLowerCase()) });
       } else {
         notFound.push(sku);
@@ -1138,14 +1638,12 @@ app.post('/api/validate-skus', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('❌ /api/validate-skus error:', err.message, err.stack);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
 
 // ── POST /api/bulk-update-pp ──────────────────────────────────
-app.post('/api/bulk-update-pp', requireAuth, async (req, res) => {
+app.post('/api/bulk-update-pp', requireAuth, requireWriteAccess, async (req, res) => {
   const { rows = [], unidentified = [], fileName = '' } = req.body;
 
   if (rows.length === 0 && unidentified.length === 0) {
@@ -1173,27 +1671,71 @@ app.post('/api/bulk-update-pp', requireAuth, async (req, res) => {
 
   const updatedBy = req.session?.user?.email || 'unknown';
   const updatedAt = new Date().toISOString();
-  const sessionId = uuidv4();
+  const sessionId = uuidv4(); // also used as the audit BatchId
 
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
 
-    let updated = 0;
+    // Role-based scope: refuse the whole upload if any SKU is outside the user's assignments
+    const scope = await getUserScope(req);
+    const { denied } = await partitionSkus(pool, scope, rows.map(r => r.skuId));
+    if (denied.length) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.PURCHASE_PRICE, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+        status: STATUS.DENIED, entityType: 'FILE', entityId: fileName || '(unnamed file)', batchId: sessionId,
+        summary: `Blocked PP upload "${fileName || 'unnamed'}": ${denied.length} SKU(s) outside the user's assigned categories/brands`,
+        details: { deniedCount: denied.length, deniedSample: denied.slice(0, 20) },
+      });
+      return res.status(403).json({
+        success: false,
+        error: `${denied.length} SKU(s) are not in your assigned categories/brands: ${denied.slice(0, 10).join(', ')}${denied.length > 10 ? ', …' : ''}. Nothing was updated.`,
+      });
+    }
+
+    // Everything below (updates + session rows + audit rows) is ONE transaction
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    // Values BEFORE the upload, for the audit trail
+    const meta = await audit.getSkuMeta(tx, rows.map(r => r.skuId));
+    const currentPP = new Map([...meta].map(([k, v]) => [k, v.pp])); // running value (handles duplicate SKUs in one CSV)
+
+    const events = [];
+    const actor = audit.actorFromReq(req);
+    let updated = 0, unchanged = 0, notFound = 0;
+
     for (const row of rows) {
-      const result = await pool.request()
+      const newPP = parseFloat(row.newPP);
+      const result = await tx.request()
         .input('SKU_ID',    sql.NVarChar(100),  row.skuId)
-        .input('PP',        sql.Decimal(10, 2), parseFloat(row.newPP))
+        .input('PP',        sql.Decimal(10, 2), newPP)
         .input('UpdatedBy', sql.NVarChar(150),  updatedBy)
         .query(`
           UPDATE InternalProducts
           SET PP = @PP, ManualPP_UpdatedAt = GETDATE(), ManualPP_UpdatedBy = @UpdatedBy
           WHERE SKU_ID = @SKU_ID
         `);
-      if (result.rowsAffected[0] > 0) updated++;
+      if (result.rowsAffected[0] === 0) { notFound++; continue; }
+      updated++;
+
+      const key = audit.normSku(row.skuId);
+      const m = meta.get(key) || {};
+      const oldPP = currentPP.get(key);
+      currentPP.set(key, newPP);
+      if (oldPP !== null && oldPP !== undefined && Number(oldPP) === newPP) { unchanged++; continue; } // no real change → no audit noise
+
+      events.push({
+        ...actor, module: MODULES.PURCHASE_PRICE, action: ACTIONS.UPDATE, source: SOURCES.CSV_UPLOAD,
+        entityType: 'SKU', entityId: row.skuId, category: m.category, brand: m.brand,
+        fieldName: 'PP', oldValue: oldPP, newValue: newPP,
+        summary: `PP of ${row.skuId} changed from ${oldPP ?? 'none'} to ${newPP} (CSV upload)`,
+        batchId: sessionId, details: { fileName },
+      });
     }
 
-    await pool.request()
+    await tx.request()
       .input('SessionID',         sql.NVarChar(36),  sessionId)
       .input('UploadedBy',        sql.NVarChar(150), updatedBy)
       .input('TotalRowsInCSV',    sql.Int,           rows.length + unidentified.length)
@@ -1211,7 +1753,7 @@ app.post('/api/bulk-update-pp', requireAuth, async (req, res) => {
       const BATCH = 50;
       for (let i = 0; i < unidentified.length; i += BATCH) {
         const batch  = unidentified.slice(i, i + BATCH);
-        const req2   = pool.request();
+        const req2   = tx.request();
         const values = batch.map((row, idx) => {
           const n = i + idx;
           req2.input(`sid${n}`,  sql.NVarChar(36),   sessionId);
@@ -1227,6 +1769,18 @@ app.post('/api/bulk-update-pp', requireAuth, async (req, res) => {
       }
     }
 
+    // One summary row for the upload + one row per changed SKU (all share BatchId = sessionId)
+    events.unshift({
+      ...actor, module: MODULES.PURCHASE_PRICE, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+      entityType: 'FILE', entityId: fileName || '(unnamed file)', batchId: sessionId,
+      summary: `PP upload "${fileName || 'unnamed'}": ${events.length} changed, ${unchanged} unchanged, ${unidentified.length} unidentified`,
+      details: { fileName, totalRows: rows.length + unidentified.length, matched: updated, changed: events.length,
+                 unchanged, notFound, unidentified: unidentified.length },
+    });
+    await audit.recordMany(tx, events);
+
+    await tx.commit(); tx = null;
+
     console.log(`✅ /api/bulk-update-pp — session=${sessionId} | updated=${updated} | unidentified=${unidentified.length} | by=${updatedBy}`);
 
     res.json({
@@ -1235,10 +1789,16 @@ app.post('/api/bulk-update-pp', requireAuth, async (req, res) => {
     });
 
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error('❌ /api/bulk-update-pp error:', err.message, err.stack);
+    if (pool) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.PURCHASE_PRICE, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+        status: STATUS.FAILED, entityType: 'FILE', entityId: fileName || '(unnamed file)', batchId: sessionId,
+        summary: `PP upload "${fileName || 'unnamed'}" failed, nothing was changed: ${err.message}`,
+      });
+    }
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1257,6 +1817,15 @@ app.post('/api/stock-snapshot', requireAuth, async (req, res) => {
     return res.status(400).json({ success: false, error: `Too many SKUs (${skus.length}). Maximum 10000.` });
   }
   try {
+    // Role-based scope: only SKUs the user is assigned to
+    const scope = await getUserScope(req);
+    if (!scope.unrestricted) {
+      const scopePool = await getSqlPool();
+      const { denied } = await partitionSkus(scopePool, scope, skus);
+      if (denied.length) {
+        return res.status(403).json({ success: false, error: `${denied.length} SKU(s) are not in your assigned categories/brands` });
+      }
+    }
     // Live per-item reads are limited by Shopify's API rate limit (and the 230s App Service
     // request timeout), so big exports use the last-synced DB view instead of live stock.
     const LIVE_MAX_SKUS = 500;
@@ -1282,8 +1851,8 @@ app.post('/api/stock-snapshot', requireAuth, async (req, res) => {
 // logged in. For each SKU it shows what the DB view says, what Shopify says
 // live, and the final per-location result the sheet would use.
 // NOTE: a "+" inside a SKU must be written as %2B in the URL.
-app.get('/api/stock-check', requireAuth, async (req, res) => {
-  const skus = [].concat(req.query.sku || []).map(s => String(s).trim()).filter(Boolean);
+app.get('/api/stock-check', requireRole(['admin', 'supervisor']), async (req, res) => {
+  const skus = [].concat(req.query.sku || []).map(s => normalizeSKU(String(s)) || '').filter(Boolean);
   if (skus.length === 0 || skus.length > 20) {
     return res.status(400).json({ success: false, error: 'Pass 1-20 SKUs, e.g. /api/stock-check?sku=YD3200C5FHBOX' });
   }
@@ -1294,7 +1863,7 @@ app.get('/api/stock-check', requireAuth, async (req, res) => {
     const result = {};
     for (const sku of skus) result[sku] = { dbView: {}, final: {} };
     for (const r of viewRows) {
-      const k = String(r.sku || '').trim();
+      const k = normalizeSKU(r.sku) || '';
       if (wanted.has(k.toLowerCase())) {
         const target = skus.find(x => x.toLowerCase() === k.toLowerCase());
         result[target].dbView[String(r.location_name).trim()] = Number(r.quantity);
@@ -1320,7 +1889,7 @@ app.get('/api/stock-check', requireAuth, async (req, res) => {
 // rows: [{ skuId, stock: { "<Location>": "<cell text>" } }]
 // Blank cell = 0. Diffs against live Shopify stock, pushes only the changes
 // to Shopify, and writes each change to InventoryUpdateLog.
-app.post('/api/bulk-update-stock', requireAuth, async (req, res) => {
+app.post('/api/bulk-update-stock', requireAuth, requireWriteAccess, async (req, res) => {
   const { rows = [], fileName = '', ppSessionId = null } = req.body;
 
   if (!Array.isArray(rows) || rows.length === 0) {
@@ -1339,10 +1908,62 @@ app.post('/api/bulk-update-stock', requireAuth, async (req, res) => {
   let pool;
   try {
     pool = await getSqlPool();
+
+    // Role-based scope: refuse the whole upload if any SKU is outside the user's assignments
+    const scope = await getUserScope(req);
+    const { denied } = await partitionSkus(pool, scope, rows.map(r => r.skuId));
+    if (denied.length) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.STOCK, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+        status: STATUS.DENIED, entityType: 'FILE', entityId: fileName || '(unnamed file)',
+        summary: `Blocked stock upload "${fileName || 'unnamed'}": ${denied.length} SKU(s) outside the user's assigned categories/brands`,
+        details: { deniedCount: denied.length, deniedSample: denied.slice(0, 20), ppSessionId },
+      });
+      return res.status(403).json({
+        success: false,
+        error: `${denied.length} SKU(s) are not in your assigned categories/brands: ${denied.slice(0, 10).join(', ')}${denied.length > 10 ? ', …' : ''}. Nothing was changed.`,
+      });
+    }
+
     const result = await applyStockUpdates(pool, { rows, updatedBy, ppSessionId, fileName });
+
+    // Audit AFTER the Shopify push (an external call can't be rolled back, so we record what actually happened)
+    const actor = audit.actorFromReq(req);
+    const meta  = await audit.getSkuMeta(pool, (result.changes || []).map(c => c.sku)).catch(() => new Map());
+    const events = (result.changes || []).map(c => {
+      const m = meta.get(audit.normSku(c.sku)) || {};
+      const ok = c.status === 'Pushed';
+      return {
+        ...actor, module: MODULES.STOCK, action: ACTIONS.UPDATE, source: SOURCES.CSV_UPLOAD,
+        status: ok ? STATUS.SUCCESS : STATUS.FAILED,
+        entityType: 'SKU', entityId: c.sku, category: m.category, brand: m.brand,
+        fieldName: `Stock - ${c.location}`, oldValue: c.oldQty, newValue: c.newQty,
+        summary: ok
+          ? `Stock of ${c.sku} at ${c.location} changed from ${c.oldQty ?? 'inactive'} to ${c.newQty}`
+          : `FAILED to change stock of ${c.sku} at ${c.location} (${c.oldQty ?? 'inactive'} → ${c.newQty})`,
+        batchId: result.sessionId, details: { fileName, ppSessionId },
+      };
+    });
+    events.unshift({
+      ...actor, module: MODULES.STOCK, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+      status: result.failed > 0 ? STATUS.PARTIAL : STATUS.SUCCESS,
+      entityType: 'FILE', entityId: fileName || '(unnamed file)', batchId: result.sessionId,
+      summary: `Stock upload "${fileName || 'unnamed'}": ${result.pushed} pushed, ${result.failed} failed, ${result.unchanged} unchanged`,
+      details: { fileName, ppSessionId, changed: result.changed, pushed: result.pushed, failed: result.failed, unchanged: result.unchanged },
+    });
+    await audit.recordSafe(pool, events);
+
     res.json({ success: true, data: { ...result, updatedBy, updatedAt: new Date().toISOString() } });
   } catch (err) {
     console.error('❌ /api/bulk-update-stock error:', err.message, err.stack);
+    if (pool) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.STOCK, action: ACTIONS.BULK_UPLOAD, source: SOURCES.CSV_UPLOAD,
+        status: STATUS.FAILED, entityType: 'FILE', entityId: fileName || '(unnamed file)',
+        summary: `Stock upload "${fileName || 'unnamed'}" failed: ${String(err.message).slice(0, 300)}`,
+        details: { fileName, ppSessionId },
+      });
+    }
     const known = (err.status && err.status < 500) || err.status === 502;
     res.status(err.status || 500).json({
       success: false,
@@ -1350,8 +1971,6 @@ app.post('/api/bulk-update-stock', requireAuth, async (req, res) => {
       technical: err.technical || (known ? undefined : err.message),
       details: err.details,
     });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1385,8 +2004,6 @@ app.get('/api/bulk-upload-history', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('❌ /api/bulk-upload-history error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1409,8 +2026,6 @@ app.get('/api/bulk-upload-session/:sessionId/unidentified', requireAuth, async (
   } catch (err) {
     console.error(`❌ /api/bulk-upload-session/${sessionId}/unidentified:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1452,8 +2067,6 @@ app.get('/api/bulk-upload-session/:sessionId/export', requireAuth, async (req, r
   } catch (err) {
     console.error(`❌ /api/bulk-upload-session/${sessionId}/export:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1479,8 +2092,6 @@ app.get('/api/app-settings/:key', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('❌ /api/app-settings GET error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1489,7 +2100,7 @@ app.get('/api/app-settings/:key', requireAuth, async (req, res) => {
 
 
 // ── PUT /api/app-settings/:key ──────────────────────────────────
-app.put('/api/app-settings/:key', requireAuth, async (req, res) => {
+app.put('/api/app-settings/:key', requireAuth, requireRole(['admin', 'supervisor']), async (req, res) => {
   const { value } = req.body;
   if (value == null || value === '') {
     return res.status(400).json({ success: false, error: 'value is required' });
@@ -1497,9 +2108,17 @@ app.put('/api/app-settings/:key', requireAuth, async (req, res) => {
 
   const updatedBy = req.session?.user?.email || 'unknown';
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const before = await tx.request()
+      .input('Key', sql.NVarChar(100), req.params.key)
+      .query(`SELECT SettingValue FROM AppSettings WHERE SettingKey = @Key`);
+
+    const result = await tx.request()
       .input('Key',       sql.NVarChar(100), req.params.key)
       .input('Value',     sql.NVarChar(100), String(value))
       .input('UpdatedBy', sql.NVarChar(150), updatedBy)
@@ -1511,15 +2130,24 @@ app.put('/api/app-settings/:key', requireAuth, async (req, res) => {
       `);
 
     if (!result.recordset.length) {
+      await tx.rollback(); tx = null;
       return res.status(404).json({ success: false, error: `Setting not found: ${req.params.key}` });
     }
+    const oldValue = before.recordset[0]?.SettingValue;
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.BUSINESS_VARS, action: ACTIONS.UPDATE, source: SOURCES.UI,
+      entityType: 'SETTING', entityId: req.params.key, fieldName: req.params.key,
+      oldValue, newValue: String(value),
+      summary: `Setting "${req.params.key}" changed from ${oldValue ?? 'none'} to ${value}`,
+    });
+    await tx.commit(); tx = null;
+
     console.log(`✅ /api/app-settings/${req.params.key} updated to ${value} by ${updatedBy}`);
     res.json({ success: true, data: result.recordset[0] });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error('❌ /api/app-settings PUT error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1551,11 +2179,14 @@ app.get('/api/category-settings', requireAuth, async (req, res) => {
         cs.UpdatedAt, cs.UpdatedBy
       ORDER BY cs.CategoryName
     `);
-    res.json({ success: true, data: result.recordset });
+    // Restricted salespeople only get the categories they are assigned to.
+    const scope = await getUserScope(req);
+    const rows = scope.unrestricted
+      ? result.recordset
+      : result.recordset.filter((r) => scope.allowsCategory(r.CategoryName));
+    res.json({ success: true, data: rows });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1566,8 +2197,23 @@ app.get('/api/category-settings', requireAuth, async (req, res) => {
 
 
 
+// ── GET /api/internal-categories ──────────────────────────────
+// Category NAMES only (no settings). Used by the Category Mapping tab, which
+// every role may use, so it must not depend on the per-salesperson filtered
+// /api/category-settings response.
+app.get('/api/internal-categories', requireAuth, async (req, res) => {
+  try {
+    const pool = await getSqlPool();
+    const result = await pool.request().query(
+      `SELECT DISTINCT CategoryName FROM CategorySettings WHERE CategoryName IS NOT NULL ORDER BY CategoryName`);
+    res.json({ success: true, data: result.recordset.map((r) => r.CategoryName) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // ── PUT /api/category-settings/:category ─────────────────────
-app.put('/api/category-settings/:category', requireAuth, async (req, res) => {
+app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', 'supervisor']), async (req, res) => {
   const categoryName = decodeURIComponent(req.params.category);
   const { GST, CostOfBusiness, ProfitMargin, PPLookbackDays, ScrapFreqDays, IsScrapEnabled } = req.body;
   const updatedBy = req.session?.user?.email || 'unknown';
@@ -1604,10 +2250,20 @@ app.put('/api/category-settings/:category', requireAuth, async (req, res) => {
   }
 
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
+    tx = new sql.Transaction(pool);
+    await tx.begin();
 
-    const result = await pool.request()
+    const FIELDS = ['GST', 'CostOfBusiness', 'ProfitMargin', 'PPLookbackDays', 'ScrapFreqDays', 'IsScrapEnabled'];
+    const oldRes = await tx.request()
+      .input('CategoryName', sql.NVarChar(200), categoryName)
+      .query(`SELECT GST, CostOfBusiness, ProfitMargin, PPLookbackDays, ScrapFreqDays, IsScrapEnabled
+              FROM CategorySettings WHERE CategoryName = @CategoryName`);
+    const oldRow = oldRes.recordset[0] || null;
+
+    const result = await tx.request()
       .input('CategoryName',    sql.NVarChar(200),  categoryName)
       .input('GST',             sql.Decimal(5, 2),  GST            ?? null)
       .input('CostOfBusiness',  sql.Decimal(5, 2),  CostOfBusiness ?? null)
@@ -1644,11 +2300,28 @@ app.put('/api/category-settings/:category', requireAuth, async (req, res) => {
         WHERE CategoryName = @CategoryName;
       `);
 
-    res.json({ success: true, data: result.recordset[0] });
+    // Field-by-field before/after (one audit row per save; the list goes in Details.changes)
+    const norm = (v) => (v === null || v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : Number(v));
+    const newRow = result.recordset[0];
+    const changes = FIELDS
+      .map((f) => ({ field: f, old: oldRow ? norm(oldRow[f]) : null, new: norm(newRow[f]) }))
+      .filter((c) => !oldRow || c.old !== c.new);
+    const text = changes.map((c) => `${c.field} ${c.old ?? 'none'} → ${c.new ?? 'none'}`).join(', ');
+
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.BUSINESS_VARS, action: oldRow ? ACTIONS.UPDATE : ACTIONS.CREATE, source: SOURCES.UI,
+      entityType: 'CATEGORY', entityId: categoryName, category: categoryName,
+      summary: oldRow
+        ? `Category settings for ${categoryName}: ${text || 'saved, no values changed'}`
+        : `Category settings created for ${categoryName}: ${text}`,
+      details: { changes },
+    });
+    await tx.commit(); tx = null;
+
+    res.json({ success: true, data: newRow });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1677,8 +2350,6 @@ app.get('/api/users', requireRole('admin'), async (req, res) => {
   } catch (err) {
     console.error('❌ /api/users GET error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1697,9 +2368,18 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
 
   const addedBy = req.session.user.email;
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    await pool.request()
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const prev = await tx.request()
+      .input('Email', sql.NVarChar(255), normalizedEmail)
+      .query(`SELECT Role FROM UserRoles WHERE Email = @Email`);
+    const oldRole = prev.recordset[0]?.Role ?? null;
+
+    await tx.request()
       .input('Email',   sql.NVarChar(255), normalizedEmail)
       .input('Role',    sql.NVarChar(50),  role)
       .input('AddedBy', sql.NVarChar(255), addedBy)
@@ -1717,13 +2397,21 @@ app.post('/api/users', requireRole('admin'), async (req, res) => {
           VALUES (@Email, @Role, @AddedBy);
       `);
 
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.USERS, action: oldRole ? ACTIONS.UPDATE : ACTIONS.CREATE, source: SOURCES.UI,
+      entityType: 'USER', entityId: normalizedEmail, fieldName: 'Role', oldValue: oldRole, newValue: role,
+      summary: oldRole
+        ? `Role of ${normalizedEmail} changed from ${oldRole} to ${role}`
+        : `Added ${normalizedEmail} as ${role}`,
+    });
+    await tx.commit(); tx = null;
+
     console.log(`✅ /api/users — upserted: ${normalizedEmail} as ${role} by ${addedBy}`);
     res.json({ success: true, data: { email: normalizedEmail, role } });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error('❌ /api/users POST error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1738,22 +2426,37 @@ app.delete('/api/users/:email', requireRole('admin'), async (req, res) => {
   }
 
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const prev = await tx.request()
+      .input('Email', sql.NVarChar(255), targetEmail)
+      .query(`SELECT Role FROM UserRoles WHERE Email = @Email`);
+    const result = await tx.request()
       .input('Email', sql.NVarChar(255), targetEmail)
       .query(`DELETE FROM UserRoles WHERE Email = @Email`);
 
     if (result.rowsAffected[0] === 0) {
+      await tx.rollback(); tx = null;
       return res.status(404).json({ success: false, error: 'User not found' });
     }
+    const oldRole = prev.recordset[0]?.Role ?? null;
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.USERS, action: ACTIONS.DELETE, source: SOURCES.UI,
+      entityType: 'USER', entityId: targetEmail, fieldName: 'Role', oldValue: oldRole, newValue: null,
+      summary: `Removed access for ${targetEmail} (was ${oldRole ?? 'unknown role'})`,
+    });
+    await tx.commit(); tx = null;
+
     console.log(`✅ /api/users DELETE — removed: ${targetEmail} by ${selfEmail}`);
     res.json({ success: true });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error(`❌ /api/users DELETE error:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -1761,7 +2464,7 @@ app.delete('/api/users/:email', requireRole('admin'), async (req, res) => {
 // ── POST /api/run-recommendation-engine ───────────────────────
 const activeJobs = new Map();
 
-app.post('/api/run-recommendation-engine', requireAuth, async (req, res) => {
+app.post('/api/run-recommendation-engine', requireAuth, requireWriteAccess, async (req, res) => {
   const id         = uuidv4();
   const startedBy  = req.session?.user?.email || 'unknown';
 
@@ -1784,6 +2487,13 @@ app.post('/api/run-recommendation-engine', requireAuth, async (req, res) => {
 
   console.log(`🚀 Recommendation engine triggered by ${startedBy} | job=${id}`);
 
+  const engineActor = audit.actorFromReq(req);
+  getSqlPool().then(p => audit.recordSafe(p, {
+    ...engineActor, module: MODULES.SCRAPER, action: ACTIONS.TRIGGER, source: SOURCES.UI,
+    entityType: 'JOB', entityId: id, summary: 'Started the recommendation engine (recalculates recommended prices)',
+    details: { jobId: id, job: 'recommendation-engine' },
+  })).catch(() => {});
+
   (async () => {
     const job = activeJobs.get(id);
     try {
@@ -1795,11 +2505,15 @@ app.post('/api/run-recommendation-engine', requireAuth, async (req, res) => {
       const competitorMap    = buildCompetitorMap(competitorRows);
       const recommendations  = generateRecommendations(internalProducts, competitorMap, categorySettings);
       await updateRecommendedSP(pool, recommendations);
-      await pool.close();
 
       job.status       = 'done';
       job.updatedCount = recommendations.length;
       job.finishedAt   = new Date().toISOString();
+      await audit.recordSafe(pool, {
+        ...engineActor, module: MODULES.SCRAPER, action: ACTIONS.FINISH, source: SOURCES.SYSTEM,
+        entityType: 'JOB', entityId: id, summary: `Recommendation engine finished: ${recommendations.length} recommended prices recalculated`,
+        details: { jobId: id, job: 'recommendation-engine', updatedCount: recommendations.length },
+      });
       console.log(`✅ Recommendation engine done | job=${id} | updated=${recommendations.length}`);
 
     } catch (err) {
@@ -1807,6 +2521,13 @@ app.post('/api/run-recommendation-engine', requireAuth, async (req, res) => {
       job.error      = err.message;
       job.finishedAt = new Date().toISOString();
       console.error(`❌ Recommendation engine failed | job=${id}:`, err.message);
+      try {
+        await audit.recordSafe(await getSqlPool(), {
+          ...engineActor, module: MODULES.SCRAPER, action: ACTIONS.FINISH, source: SOURCES.SYSTEM, status: STATUS.FAILED,
+          entityType: 'JOB', entityId: id, summary: `Recommendation engine failed: ${String(err.message).slice(0, 300)}`,
+          details: { jobId: id, job: 'recommendation-engine' },
+        });
+      } catch (_) {}
     }
   })();
 
@@ -1945,6 +2666,14 @@ if (categoryNames.length === 0) {
     job.logs.push(line);
   }
 
+  const scraperActor = audit.actorFromReq(req);
+  const scraperNote = (e) => getSqlPool().then(p => audit.recordSafe(p, { ...scraperActor, entityType: 'JOB', entityId: id, module: MODULES.SCRAPER, ...e })).catch(() => {});
+  scraperNote({
+    action: ACTIONS.TRIGGER, source: SOURCES.UI,
+    summary: `Started scraper for ${categoryNames.length} categor${categoryNames.length === 1 ? 'y' : 'ies'}: ${categoryNames.join(', ').slice(0, 300)}`,
+    details: { jobId: id, categoryNames },
+  });
+
   jobLog(`🚀 Scraper started by ${startedBy}`);
   console.log(`🚀 Manual scraper triggered by ${startedBy} | job=${id}`);
 
@@ -1990,11 +2719,22 @@ const outcome = await runManualScraper({
         jobLog('✅ Scraper completed successfully.');
         console.log(`✅ Manual scraper done | job=${id}`);
       }
+      scraperNote({
+        action: ACTIONS.FINISH, source: SOURCES.SYSTEM,
+        status: job.status === 'done' ? (job.failedCategories.length ? STATUS.PARTIAL : STATUS.SUCCESS)
+              : job.status === 'cancelled' ? STATUS.PARTIAL : STATUS.FAILED,
+        summary: job.status === 'cancelled' ? 'Scraper was cancelled'
+               : job.status === 'done' ? `Scraper finished: ${job.succeededCategories.length} categor${job.succeededCategories.length === 1 ? 'y' : 'ies'} scraped, ${job.failedCategories.length} with no data`
+               : `Scraper failed: ${String(job.error || '').slice(0, 300)}`,
+        details: { jobId: id, status: job.status, succeeded: job.succeededCategories, failed: job.failedCategories },
+      });
     } catch (err) {
       job.status     = 'error';
       job.error      = err.message;
       job.finishedAt = new Date().toISOString();
       jobLog(`❌ Fatal error: ${err.message}`);
+      scraperNote({ action: ACTIONS.FINISH, source: SOURCES.SYSTEM, status: STATUS.FAILED,
+        summary: `Scraper crashed: ${String(err.message).slice(0, 300)}`, details: { jobId: id } });
       console.error(`❌ Manual scraper failed | job=${id}:`, err.message);
     }
   })();
@@ -2108,8 +2848,6 @@ app.get('/api/scrape-stats/runs', requireRole(['admin', 'supervisor']), async (r
   } catch (err) {
     console.error('❌ /api/scrape-stats/runs error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2122,8 +2860,6 @@ app.get('/api/scrape-stats/:runId', requireRole(['admin', 'supervisor']), async 
   } catch (err) {
     console.error('❌ /api/scrape-stats/:runId error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2141,8 +2877,6 @@ app.get('/api/scrape-stats/:runId/sku-matches.csv', requireRole(['admin', 'super
   } catch (err) {
     console.error('❌ /api/scrape-stats/:runId/sku-matches.csv error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2157,8 +2891,6 @@ app.get('/api/scrape-stats/:runId/sku-matches', requireRole(['admin', 'superviso
   } catch (err) {
     console.error('❌ /api/scrape-stats/:runId/sku-matches error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2180,7 +2912,7 @@ app.get('/api/health', (req, res) => {
 // ── GET /api/store-categories ─────────────────────────────────
 // Returns all store+slug pairs from urls.js as a flat list.
 // This is the "source" side of the mapping UI.
-app.get('/api/store-categories', requireRole(['admin', 'supervisor']), (req, res) => {
+app.get('/api/store-categories', requireAuth, (req, res) => {
   const flat = [];
   for (const store of STORES) {
     for (const category of store.categories) {
@@ -2205,7 +2937,7 @@ app.get('/api/store-categories', requireRole(['admin', 'supervisor']), (req, res
 
 // ── GET /api/category-mappings ────────────────────────────────
 // Returns all saved mappings from CategoryMappings table.
-app.get('/api/category-mappings', requireRole(['admin', 'supervisor']), async (req, res) => {
+app.get('/api/category-mappings', requireAuth, async (req, res) => {
   let pool;
   try {
     pool = await getSqlPool();
@@ -2218,17 +2950,17 @@ app.get('/api/category-mappings', requireRole(['admin', 'supervisor']), async (r
   } catch (err) {
     console.error('❌ /api/category-mappings GET error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
 
 
 // ── POST /api/category-mappings ───────────────────────────────
+// Open to every authenticated role (admin, supervisor, sales — assigned or not).
+// Deliberately NOT behind requireWriteAccess and NOT category/brand scoped.
 // Many-to-many: always INSERTs a new row unless the exact triple
 // (StoreName + StoreSlug + InternalCategory) already exists.
-app.post('/api/category-mappings', requireRole(['admin', 'supervisor']), async (req, res) => {
+app.post('/api/category-mappings', requireAuth, async (req, res) => {
   const { internalCategory, storeName, storeSlug } = req.body;
 
   if (!internalCategory || !storeName || !storeSlug) {
@@ -2240,9 +2972,20 @@ app.post('/api/category-mappings', requireRole(['admin', 'supervisor']), async (
 
   const mappedBy = req.session?.user?.email || 'unknown';
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const existed = await tx.request()
+      .input('InternalCategory', sql.NVarChar(200), internalCategory)
+      .input('StoreName',        sql.NVarChar(100), storeName)
+      .input('StoreSlug',        sql.NVarChar(200), storeSlug)
+      .query(`SELECT 1 AS x FROM CategoryMappings
+              WHERE StoreName = @StoreName AND StoreSlug = @StoreSlug AND InternalCategory = @InternalCategory`);
+
+    const result = await tx.request()
       .input('InternalCategory', sql.NVarChar(200), internalCategory)
       .input('StoreName',        sql.NVarChar(100), storeName)
       .input('StoreSlug',        sql.NVarChar(200), storeSlug)
@@ -2267,13 +3010,22 @@ app.post('/api/category-mappings', requireRole(['admin', 'supervisor']), async (
           AND InternalCategory = @InternalCategory;
       `);
 
+    if (!existed.recordset.length) { // only a NEW mapping is a change worth auditing
+      await audit.record(tx, {
+        ...audit.actorFromReq(req), module: MODULES.CATEGORY_MAP, action: ACTIONS.CREATE, source: SOURCES.UI,
+        entityType: 'MAPPING', entityId: `${storeName} / ${storeSlug}`, category: internalCategory,
+        summary: `Mapped ${storeName} / ${storeSlug} → ${internalCategory}`,
+        details: { mappingId: result.recordset[0]?.ID, storeName, storeSlug, internalCategory },
+      });
+    }
+    await tx.commit(); tx = null;
+
     console.log(`✅ /api/category-mappings — mapped ${storeName}/${storeSlug} → ${internalCategory} by ${mappedBy}`);
     res.json({ success: true, data: result.recordset[0] });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error('❌ /api/category-mappings POST error:', err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2283,30 +3035,44 @@ app.post('/api/category-mappings', requireRole(['admin', 'supervisor']), async (
 
 // ── DELETE /api/category-mappings/:id ────────────────────────
 // Removes a mapping by its ID.
-app.delete('/api/category-mappings/:id', requireRole(['admin', 'supervisor']), async (req, res) => {
+app.delete('/api/category-mappings/:id', requireAuth, async (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) {
     return res.status(400).json({ success: false, error: 'Invalid ID' });
   }
 
   let pool;
+  let tx = null;
   try {
     pool = await getSqlPool();
-    const result = await pool.request()
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const prev = await tx.request().input('ID', sql.Int, id)
+      .query(`SELECT InternalCategory, StoreName, StoreSlug FROM CategoryMappings WHERE ID = @ID`);
+    const result = await tx.request()
       .input('ID', sql.Int, id)
       .query(`DELETE FROM CategoryMappings WHERE ID = @ID`);
 
     if (result.rowsAffected[0] === 0) {
+      await tx.rollback(); tx = null;
       return res.status(404).json({ success: false, error: 'Mapping not found' });
     }
+    const m = prev.recordset[0] || {};
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.CATEGORY_MAP, action: ACTIONS.DELETE, source: SOURCES.UI,
+      entityType: 'MAPPING', entityId: `${m.StoreName ?? '?'} / ${m.StoreSlug ?? id}`, category: m.InternalCategory,
+      summary: `Removed mapping ${m.StoreName ?? '?'} / ${m.StoreSlug ?? id} → ${m.InternalCategory ?? '?'}`,
+      details: { mappingId: id, ...m },
+    });
+    await tx.commit(); tx = null;
 
     console.log(`✅ /api/category-mappings DELETE — ID=${id}`);
     res.json({ success: true });
   } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
     console.error(`❌ /api/category-mappings DELETE error:`, err.message);
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 
@@ -2319,7 +3085,7 @@ app.delete('/api/category-mappings/:id', requireRole(['admin', 'supervisor']), a
 
 
 // ── POST /api/push-to-shopify ─────────────────────────────────
-app.post('/api/push-to-shopify', requireAuth, async (req, res) => {
+app.post('/api/push-to-shopify', requireAuth, requireWriteAccess, async (req, res) => {
   const { skuId, sp, isManual, confirmVariance } = req.body;
 
   if (!skuId || sp == null) {
@@ -2338,12 +3104,24 @@ app.post('/api/push-to-shopify', requireAuth, async (req, res) => {
     // ── Variance check — against your own DB, before Shopify is touched at all ──
     const checkRow = await pool.request()
       .input('SKU_ID', sql.NVarChar(100), skuId)
-      .query(`SELECT RecommendedSP, SP FROM InternalProducts WHERE SKU_ID = @SKU_ID`); // ← added SP
+      .query(`SELECT RecommendedSP, SP, Category, Brand FROM InternalProducts WHERE SKU_ID = @SKU_ID`); // ← added SP (+ Category/Brand for RBAC)
 
     if (!checkRow.recordset.length) {
       return res.status(404).json({ success: false, error: `SKU not found: ${skuId}` });
     }
 
+    // Role-based scope: a salesperson can only push prices for their own category/brand
+    const scope = await getUserScope(req);
+    if (!scope.allows(checkRow.recordset[0].Category, checkRow.recordset[0].Brand)) {
+      await audit.recordSafe(pool, {
+        ...audit.actorFromReq(req), module: MODULES.SELLING_PRICE, action: ACTIONS.PUSH, source: SOURCES.UI,
+        status: STATUS.DENIED, entityType: 'SKU', entityId: skuId,
+        category: checkRow.recordset[0].Category, brand: checkRow.recordset[0].Brand,
+        fieldName: 'SP', newValue: parsedSP,
+        summary: `Blocked: tried to push SP ${parsedSP} for ${skuId} (not assigned to this category/brand)`,
+      });
+      return res.status(403).json({ success: false, error: 'You are not assigned to this category/brand' });
+    }
     const currentSP = checkRow.recordset[0].SP; // ← NEW: value before this push, for OldSellingPrice
     const systemSPRaw = checkRow.recordset[0].RecommendedSP;
     let systemSP = systemSPRaw != null ? parseFloat(systemSPRaw) : null;
@@ -2416,6 +3194,21 @@ app.post('/api/push-to-shopify', requireAuth, async (req, res) => {
     const result = await request.query(updateQuery);
 
     console.log(`✅ Pushed to Shopify: SKU=${skuId} | SP=₹${parsedSP} (was ₹${currentSP ?? 'N/A'}) | By=${pushedBy} | Manual=${!!isManual}`);
+
+    // Audit (Shopify already changed, so this is recorded after the fact and can't fail the request)
+    await audit.recordSafe(pool, {
+      ...audit.actorFromReq(req), module: MODULES.SELLING_PRICE, action: ACTIONS.PUSH, source: SOURCES.UI,
+      entityType: 'SKU', entityId: skuId,
+      category: checkRow.recordset[0].Category, brand: checkRow.recordset[0].Brand,
+      fieldName: 'SP', oldValue: currentSP, newValue: parsedSP,
+      summary: `Selling price of ${skuId} pushed to Shopify: ${currentSP ?? 'none'} → ${parsedSP}${isManual ? ' (manual price)' : ' (recommended price)'}`,
+      details: {
+        isManual: !!isManual,
+        systemRecommendedSP: systemSP,
+        variancePct: systemSP ? Number((variance * 100).toFixed(2)) : null,
+        varianceConfirmed: !!(requiresConfirm && confirmVariance),
+      },
+    });
     res.json({ success: true, data: result.recordset[0] });
   } catch (err) {
     console.error(`❌ /api/push-to-shopify error for ${skuId}:`, err.message);
@@ -2425,9 +3218,15 @@ app.post('/api/push-to-shopify', requireAuth, async (req, res) => {
         .input('SKU_ID', sql.NVarChar(100), skuId)
         .query(`UPDATE InternalProducts SET ShopifyPushStatus = 'failed' WHERE SKU_ID = @SKU_ID`);
     } catch (_) {}
+    try {
+      const auditPool = await getSqlPool();
+      await audit.recordSafe(auditPool, {
+        ...audit.actorFromReq(req), module: MODULES.SELLING_PRICE, action: ACTIONS.PUSH, source: SOURCES.UI,
+        status: STATUS.FAILED, entityType: 'SKU', entityId: skuId, fieldName: 'SP', newValue: parsedSP,
+        summary: `FAILED to push SP ${parsedSP} for ${skuId}: ${String(err.message).slice(0, 300)}`,
+      });
+    } catch (_) {}
     res.status(500).json({ success: false, error: err.message });
-  } finally {
-    if (pool) await pool.close();
   }
 });
 

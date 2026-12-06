@@ -95,28 +95,115 @@ async function shopifyGraphQL(query, variables, url = SHOPIFY_GRAPHQL_URL, _retr
 }
 
 // ── Step 1: look up variant + product ID by SKU (with duplicate-safety) ──
-async function getShopifyVariantBySku(sku) {
+// InternalProducts holds the CLEANED SKU (e.g. Latin "KP.1800H.001"), while the
+// Shopify variant may still carry the ORIGINAL text (Greek letters, invisible
+// marks, non-breaking hyphens...). So we:
+//   1. look up the original Shopify SKU in the Shopify views (the same listing
+//      the syncs chose when several listings clean to the same SKU),
+//   2. search Shopify with that ORIGINAL SKU (quoted) and require an exact match,
+//   3. if that finds nothing, search with the cleaned SKU the same way,
+//   4. last resort: find the variant through the listing's inventory item id
+//      (works even when Shopify's search can't handle hidden characters).
+// More than one exact match is still refused ("refusing to guess").
+// `deps` lets tests replace the GraphQL call and the view lookup.
+
+// Quote a value for Shopify's search syntax, so spaces, "+", ":" etc. in a
+// SKU don't break the query.
+function quoteForShopifySearch(value) {
+  return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+// Shows hidden / look-alike characters as <U+XXXX> in logs.
+function showRaw(s) {
+  return String(s ?? '').replace(/[^\x20-\x7E]/g, ch =>
+    '<U+' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '>');
+}
+
+async function searchVariantsExact(sku, gql) {
   const query = `
     query getVariantBySku($query: String!) {
-      productVariants(first: 5, query: $query) {
+      productVariants(first: 10, query: $query) {
         edges { node { id price sku product { id } } }
       }
     }
   `;
-  const data = await shopifyGraphQL(query, { query: `sku:${sku}` });
-  const matches = data.productVariants.edges.filter(e => e.node.sku === sku);
+  const data = await gql(query, { query: `sku:${quoteForShopifySearch(sku)}` });
+  return data.productVariants.edges.map(e => e.node).filter(n => n.sku === sku);
+}
 
-  if (matches.length === 0) {
-    log('ERROR', 'shopifyService.js', 'getShopifyVariantBySku', `No Shopify variant found for SKU: ${sku}`);
-    throw new Error(`No Shopify variant found for SKU: ${sku}`);
+async function variantFromInventoryItem(itemId, gql) {
+  const id = /^gid:\/\//.test(String(itemId)) ? String(itemId) : `gid://shopify/InventoryItem/${itemId}`;
+  const data = await gql(`
+    query variantByItem($id: ID!) {
+      inventoryItem(id: $id) { id variant { id sku product { id } } }
+    }
+  `, { id });
+  return data.inventoryItem?.variant || null;
+}
+
+async function getShopifyVariantBySku(sku, deps = {}) {
+  const gql = deps.gql || shopifyGraphQL;
+  const findListings = deps.getShopifyListingsForSku
+    || require('./azureSqlService').getShopifyListingsForSku;
+
+  // 1) original Shopify SKU from the views
+  let winner = null, others = [];
+  try {
+    ({ winner, others } = await findListings(sku));
+  } catch (err) {
+    log('WARN', 'shopifyService.js', 'getShopifyVariantBySku',
+      `Could not read the Shopify views for SKU "${sku}", searching with the SKU as given: ${err.message}`);
   }
-  if (matches.length > 1) {
-    log('ERROR', 'shopifyService.js', 'getShopifyVariantBySku', `Ambiguous SKU: ${sku} matched ${matches.length} variants`);
-    throw new Error(`Ambiguous SKU: ${sku} matched ${matches.length} variants — refusing to guess`);
+  if (winner && others.length > 0) {
+    log('WARN', 'shopifyService.js', 'getShopifyVariantBySku',
+      `SKU "${sku}" has ${others.length + 1} Shopify listings after cleaning; pushing to "${showRaw(winner._rawSKU)}" only ` +
+      `(not: ${others.map(o => `"${showRaw(o._rawSKU)}"`).join(', ')})`);
   }
 
-  const node = matches[0].node;
-  return { variantId: node.id, productId: node.product.id };
+  // Order: the listing the sync shows → the cleaned SKU → the other listings
+  // of the same SKU (the view can hold a listing Shopify no longer finds,
+  // e.g. "CRU12V3A" next to "CRU12V3A<no-break space>").
+  const tries = [];
+  const addTry = (value, method) => {
+    if (value && !tries.some(t => t.value === value)) tries.push({ value, method });
+  };
+  if (winner) addTry(winner._rawSKU, 'original-sku');
+  addTry(sku, 'cleaned-sku');
+  for (const o of others) addTry(o._rawSKU, 'other-listing');
+
+  // 2) + 3) exact search
+  for (const t of tries) {
+    const matches = await searchVariantsExact(t.value, gql);
+    if (matches.length > 1) {
+      log('ERROR', 'shopifyService.js', 'getShopifyVariantBySku', `Ambiguous SKU: ${showRaw(t.value)} matched ${matches.length} variants`);
+      throw new Error(`Ambiguous SKU: ${sku} matched ${matches.length} variants — refusing to guess`);
+    }
+    if (matches.length === 1) {
+      return { variantId: matches[0].id, productId: matches[0].product.id, shopifySku: matches[0].sku, method: t.method };
+    }
+  }
+
+  // 4) inventory item id(s): the listing the sync shows first, then the others
+  for (const listing of [winner, ...others].filter(Boolean)) {
+    const variants = new Map();
+    for (const itemId of (listing.itemIds || [])) {
+      const v = await variantFromInventoryItem(itemId, gql);
+      if (v?.id) variants.set(v.id, v);
+    }
+    if (variants.size === 1) {
+      const v = [...variants.values()][0];
+      return { variantId: v.id, productId: v.product.id, shopifySku: v.sku, method: 'inventory-item' };
+    }
+    if (variants.size > 1) {
+      log('ERROR', 'shopifyService.js', 'getShopifyVariantBySku', `Ambiguous SKU: ${sku} matched ${variants.size} variants via inventory items`);
+      throw new Error(`Ambiguous SKU: ${sku} matched ${variants.size} variants — refusing to guess`);
+    }
+  }
+
+  log('ERROR', 'shopifyService.js', 'getShopifyVariantBySku',
+    `No Shopify variant found for SKU: ${sku}` +
+    (winner ? ` (original Shopify SKU "${showRaw(winner._rawSKU)}")` : ' (not in the Shopify view)'));
+  throw new Error(`No Shopify variant found for SKU: ${sku}`);
 }
 
 // ── Step 2: update the price ──────────────────────────────────
@@ -142,9 +229,11 @@ async function updateVariantPrice(productId, variantId, price) {
 }
 
 async function pushPriceToShopify(skuId, price) {
-  const { variantId, productId } = await getShopifyVariantBySku(skuId);
+  const { variantId, productId, shopifySku, method } = await getShopifyVariantBySku(skuId);
   const updated = await updateVariantPrice(productId, variantId, price);
-  log('INFO', 'shopifyService.js', 'pushPriceToShopify', `Pushed price ${updated.price} for SKU: ${skuId}`);
+  log('INFO', 'shopifyService.js', 'pushPriceToShopify',
+    `Pushed price ${updated.price} for SKU: ${skuId}` +
+    (shopifySku !== skuId ? ` (Shopify SKU "${showRaw(shopifySku)}", found by ${method})` : ''));
   return { variantId, productId, price: updated.price };
 }
 
@@ -273,6 +362,8 @@ async function checkShopifyAccess() {
 module.exports = {
   pushPriceToShopify, fetchLiveInventoryLevels, fetchShopifyLocations, setInventoryQuantities,
   checkShopifyAccess,
+  // read-only lookup, used by tests and scripts/push_lookup_check.js
+  getShopifyVariantBySku, quoteForShopifySearch,
 };
 
 

@@ -1,4 +1,10 @@
 // src/sp_only_sync.js
+// CHANGE (SKU normalization): SKUs are now cleaned with normalizeSKU() (invisible
+// characters removed, special spaces/hyphens and Greek/Cyrillic look-alike
+// letters converted to normal ones, real characters like the trademark sign
+// kept) instead of deleting every non-ASCII character. When two Shopify SKUs
+// become the same SKU, resolveSkuCollisions() picks ONE row with the same fixed
+// rule the main sync uses, so both syncs always agree on which row's price wins.
 // Lightweight, frequent-interval sync: pulls ONLY sku, price, is_enabled,
 // in_stock from vw_Shopify_Product_SKUs and updates SP/isActive/isInStock
 // on EXISTING InternalProducts rows. Deliberately does NOT touch PP,
@@ -10,7 +16,7 @@ require('dotenv/config');
 const sql = require('mssql');
 const { AzureCliCredential, ManagedIdentityCredential } = require('@azure/identity');
 const { connectWithRetry } = require('./utils/connectWithRetry');
-const { fetchShopifySKUs, sanitizeSKU } = require('./services/azureSqlService.js');
+const { fetchShopifySKUs, normalizeSKU, resolveSkuCollisions, showCodePoints } = require('./services/azureSqlService.js');
 const { log } = require('../blobLogger');
 
 async function getTargetPool() {
@@ -35,12 +41,30 @@ function buildTVP(rows) {
   table.columns.add('isActive',  sql.Bit);
   table.columns.add('isInStock', sql.Bit);
 
-  const seen = new Set();
+  const candidates = [];
   for (const row of rows) {
-    const sku = sanitizeSKU(row.sku);
-    if (!sku || seen.has(sku)) continue; // same last-write-wins dedup pattern as the main sync
-    seen.add(sku);
-    table.rows.add(sku, row.price ?? null, row.is_enabled ? 1 : 0, row.in_stock ? 1 : 0);
+    const sku = normalizeSKU(row.sku);
+    if (!sku) continue;
+    candidates.push({
+      SKU_ID   : sku,
+      _rawSKU  : row.sku,
+      SP       : row.price ?? null,
+      isActive : row.is_enabled ? 1 : 0,
+      isInStock: row.in_stock   ? 1 : 0,
+    });
+  }
+
+  // Same collision rule as internal_db_sync.js (one row per SKU, fixed rule).
+  const { winners, collisions } = resolveSkuCollisions(candidates);
+  if (collisions.length > 0) {
+    console.log(`   ⚠️  ${collisions.length} SKUs had more than one Shopify listing after normalization — kept one each`);
+    log('WARN', 'sp_only_sync.js', 'buildTVP',
+      `${collisions.length} SKU collisions (kept one each). First: ` +
+      collisions.slice(0, 5).map(c => `"${c.sku}" <- [${c.candidates.map(x => `"${showCodePoints(x.raw)}"`).join(', ')}]`).join(' | '));
+  }
+
+  for (const w of winners) {
+    table.rows.add(w.SKU_ID, w.SP, w.isActive, w.isInStock);
   }
   return table;
 }
@@ -84,7 +108,7 @@ async function syncSPOnly() {
   return { rowsChanged: result.rowsAffected[0], totalSec };
 }
 
-module.exports = { syncSPOnly };
+module.exports = { syncSPOnly, buildTVP };
 
 if (require.main === module) {
   syncSPOnly()

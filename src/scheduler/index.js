@@ -63,7 +63,9 @@ const { CosmosClient }         = require('@azure/cosmos');
 const { STORES }               = require('../urls');
 const { scrapeCategory }       = require('../scraper/index');
 const { upsertManyFromCosmos } = require('../services/competitorPriceService');
-const { getPaths }             = require('../scraper/fileHelpers');
+// File names are case-sensitive on the Linux Function host: match them exactly.
+const { getPaths }             = require('../scraper/Filehelpers');
+const scrapeControl            = require('./scrapeControl');
 
 // ─────────────────────────────────────────────────────────────
 // SCRAPER_CONFIG — DEAD CODE, kept ONLY as historical reference.
@@ -400,7 +402,7 @@ async function pushScrapedDataToCosmos(products, label, log, meta = {}) {
 // Without this the alerts only caught up when somebody reopened the page.
 async function refreshInsightsAfterScrape(log) {
   try {
-    const { recomputeInsights } = require('../services/insightsService');
+    const { recomputeInsights } = require('../services/Insightsservice');
     const pool = await getSqlPool();
     await recomputeInsights(pool);
     log('🔔 Insights alerts refreshed from the latest scrape');
@@ -659,166 +661,241 @@ function withGroupWatchdog(group, log, work, onTimeout) {
 //   }
 // }
 
+// ─────────────────────────────────────────────────────────────
+// runScheduler — AUTOMATED scraping (Function App timer, hourly).
+//
+//  1. Global switch AUTO_SCRAPE_ENABLED off → return in ~1s (no Bright Data, no Cosmos).
+//  2. Take the SCRAPER_LOCK lease (skips if a manual or other scheduled run holds it).
+//  3. Scrape only categories whose own switch (IsScrapEnabled) is on AND that are due
+//     (CategorySettings.NextScrapDueAt). Categories without a CategorySettings row are skipped.
+//  4. Time budget (SCHEDULER_TIME_BUDGET_MIN, default 40): after it, no new products are
+//     started; unfinished categories stay due and continue on the next hourly run.
+//  5. Each category: enough products → next due = now + frequency; too few (blocked /
+//     parser broken) → retry after SCRAPE_RETRY_HOURS instead of every hour.
+//  6. Writes ScrapeRunStats / ScrapeRunSkuMatches like a manual run (Scrape Stats page).
+//
+// Returns a summary object (status: 'disabled' | 'locked' | 'nothing-due' | 'done' | 'cancelled').
+// ─────────────────────────────────────────────────────────────
 async function runScheduler(options = {}) {
-  const log         = options.log         || ((msg) => console.log(msg));
-  const isCancelled = options.isCancelled || (() => false);
-
-  const startTime = Date.now();
-  log('⏰ Scheduler starting...');
+  const log         = options.log || ((msg) => console.log(msg));
+  const externalCancel = options.isCancelled || (() => false);
+  const cfg         = scrapeControl.getSchedulerConfig();
+  const runId       = options.runId || uuidv4();
+  const runStartedAt = new Date();
+  const startTime   = Date.now();
+  const deadline    = startTime + cfg.timeBudgetMin * 60_000;
+  let budgetHit = false;
+  let switchedOff = false;   // set when someone turns the global switch OFF mid-run
+  const isCancelled = () => {
+    if (externalCancel() || switchedOff) return true;
+    if (Date.now() >= deadline) {
+      if (!budgetHit) {
+        budgetHit = true;
+        log(`⏱️  Time budget of ${cfg.timeBudgetMin} min reached — finishing up; the rest continues next run`);
+      }
+      return true;
+    }
+    return false;
+  };
+  const elog = (level, msg) => blobLog(level, 'scheduler/index.js', 'runScheduler', msg);
 
   let pool;
+  let lock = null;
+  let switchPoll = null;
+  const summary = {
+    status: 'done', runId, groups: 0, categoriesScraped: 0, categoriesRetry: 0,
+    categoriesUnfinished: 0, productsScraped: 0, cosmosPushed: 0, paused: 0, notDue: 0, deferred: 0,
+  };
 
   try {
     pool = await getSqlPool();
-    log('🔌 Connected to SQL');
 
-    const scraperConfig = await loadScraperConfigFromDB(pool);
-    log(`📋 Loaded ${scraperConfig.length} mapping rows from CategoryMappings`);
-
-    if (scraperConfig.length === 0) {
-      log('⚠️  No category mappings found in DB — nothing to scrape.');
-      log('   Go to Settings → Category Mapping and link store categories to internal categories first.');
-      return;
+    // 1. Global switch
+    if (!(await scrapeControl.isAutoScrapeEnabled(pool))) {
+      log('⏸️  Automated scraping is OFF (Settings → Scraping Config). Nothing to do.');
+      return { ...summary, status: 'disabled' };
     }
 
-    const scheduleRows = await loadScrapingSchedule(pool, scraperConfig);
-    const scheduleMap  = new Map(scheduleRows.map(r => [r.Category, r]));
-
-    const due     = [];
-    const skipped = [];
-    const paused  = [];
-
-    for (const config of scraperConfig) {
-      const schedule  = scheduleMap.get(config.categoryName);
-      const isEnabled = schedule ? (schedule.IsScrapEnabled !== false && schedule.IsScrapEnabled !== 0) : true;
-      const freqDays  = schedule?.ScrapFreqDays ?? DEFAULT_FREQ_DAYS;
-      const nextDue   = schedule?.NextScrapDueAt ?? null;
-
-      if (!isEnabled) {
-        paused.push({ ...config, freqDays });
-        continue;
-      }
-
-      if (isDue(nextDue)) {
-        due.push({ ...config, freqDays, nextDue });
-      } else {
-        skipped.push({ ...config, freqDays, nextDue });
-      }
+    // 2. Lock
+    lock = await scrapeControl.acquireScrapeLock(pool, { kind: 'sched', runId, minutes: cfg.lockLeaseMin });
+    if (!lock.acquired) {
+      const h = lock.heldBy;
+      log(`🔒 Another scraper run holds the lock (${h?.owner || 'unknown'} until ${h?.expiresAt?.toISOString?.() || '?'}) — skipping this run`);
+      elog('WARN', `Skipped: lock held by ${h?.owner || 'unknown'}`);
+      lock = null;
+      return { ...summary, status: 'locked' };
     }
 
-    log(`✅ Due for scraping  : ${due.length} category mappings`);
-    log(`⏭️  Not due yet       : ${skipped.length} category mappings`);
+    // Re-read the global switch every 2 min: turning it OFF stops new products.
+    switchPoll = setInterval(async () => {
+      try {
+        pool = await getHealthySqlPool(pool);
+        if (!(await scrapeControl.isAutoScrapeEnabled(pool)) && !switchedOff) {
+          switchedOff = true;
+          log('⏸️  Automated scraping was switched OFF — stopping after the products in flight');
+          elog('INFO', 'Global switch turned OFF mid-run — stopping');
+        }
+      } catch (_) { /* transient: try again next tick */ }
+    }, 120_000);
+    if (switchPoll.unref) switchPoll.unref();
 
-    if (paused.length > 0) {
-      log(`⏸️  Paused (Settings) : ${paused.length} category mappings`);
-      paused.forEach(r => log(`   → ${r.categoryName}`));
+    // 3. Plan
+    const mappings = await loadScraperConfigFromDB(pool);
+    const settingsRows = await scrapeControl.loadCategoryScheduleRows(pool);
+    const fullPlan = scrapeControl.planScheduledRun(mappings, settingsRows, new Date());
+    const plan = scrapeControl.limitPlan(fullPlan, cfg.maxStorePagesPerRun);
+    summary.paused = plan.paused.length;
+    summary.notDue = plan.notDue.length;
+    summary.groups = plan.groups.length;
+    summary.deferred = plan.deferred.length;
+    if (plan.deferred.length) {
+      log(`🧮 Limit: ${cfg.maxStorePagesPerRun} store pages per run — ${plan.deferred.length} due categories wait for the next run(s)`);
+      elog('INFO', `Per-run limit ${cfg.maxStorePagesPerRun}: deferred ${plan.deferred.length} categories (${plan.deferred.slice(0, 20).join(', ')}${plan.deferred.length > 20 ? ', …' : ''})`);
     }
 
-    skipped.forEach(r => log(`⏭️  Skipping ${r.categoryName} — next due: ${r.nextDue}`));
+    log(`📋 Categories — due: ${fullPlan.dueCategories.size} (this run: ${plan.dueCategories.size}) | not due: ${plan.notDue.length} | switched off: ${plan.paused.length}` +
+        (plan.noSettings.length ? ` | no settings row (skipped): ${plan.noSettings.length}` : '') +
+        (plan.noProducts.length ? ` | no products (skipped): ${plan.noProducts.length}` : ''));
+    if (plan.noSettings.length) elog('WARN', `Mapped categories without CategorySettings row (skipped): ${plan.noSettings.join(', ')}`);
+    if (plan.noProducts.length) elog('WARN', `Mapped categories without InternalProducts rows (skipped, nowhere to store scrape dates): ${plan.noProducts.join(', ')}`);
 
-    if (due.length === 0) {
-      log('ℹ️  Nothing to scrape — all categories are up to date.');
-      return;
+    if (plan.groups.length === 0) {
+      log('ℹ️  Nothing due.');
+      return { ...summary, status: 'nothing-due' };
     }
 
-    const dueGroups = groupByStoreSlug(due);
-    log(`\n🚀 Starting scrapes for ${dueGroups.length} unique store pages (covering ${due.length} category mappings)...`);
+    log(`🚀 Scraping ${plan.groups.length} store pages for: ${[...plan.dueCategories.keys()].join(', ')}`);
+    elog('INFO', `Run ${runId}: ${plan.groups.length} store pages, categories: ${[...plan.dueCategories.keys()].join(', ')}`);
 
     const SCRAPE_CONCURRENCY = Number(process.env.SCRAPE_CONCURRENCY) || 8;
     const limit = getGlobalScrapeLimiter(SCRAPE_CONCURRENCY);
-    log(`⚙️  Concurrency: ${SCRAPE_CONCURRENCY} parallel Bright Data requests (SCRAPE_CONCURRENCY env var, shared globally)`);
 
-    let totalScraped   = 0;
-    let totalFailed    = 0;
-    let totalPushed    = 0;
-    let categoriesDone = 0;
+    // Scrape stats are optional — a failure here must not stop the run.
+    let skuSets = null;
+    try { skuSets = await loadInternalSkuSets(pool); }
+    catch (err) { log(`⚠️  Could not load SKU sets for stats: ${err.message}`); }
 
-    // Groups now run CONCURRENTLY — actual HTTP concurrency is still
-    // capped by the shared `limit` above, so this is safe. Cancellation
-    // check moved inside each group's task: groups not yet started when
-    // cancel fires are skipped, but any group already mid-scrape will
-    // finish (same "never cancel mid-scrape" intent, adapted for
-    // concurrent groups instead of one at a time).
-    await Promise.all(dueGroups.map((group) => withGroupWatchdog(group, log, async () => {
-      if (isCancelled()) {
-        log(`🛑 Cancellation requested — skipping ${group.storeName}/${group.slug} (will retry next run)`);
-        return;
-      }
+    const groupResults = [];
+    const statsRows = [];
+    const skuMatchRows = [];
 
-      const resolved = resolveStoreConfig(group.storeName, group.slug);
+    await Promise.all(plan.groups.map((group) => {
+      const gr = { categoryNames: group.categoryNames, saved: 0, failed: 0, completed: false };
+      groupResults.push(gr);
+      const label = `${group.storeName}/${group.slug}`;
 
-      if (!resolved) {
-        log(`⚠️  Config error: storeName="${group.storeName}" slug="${group.slug}" not found in urls.js`);
-        log(`   Check the Category Mapping for: ${group.categoryNames.join(', ')}`);
-        return;
-      }
+      return withGroupWatchdog(group, log, async () => {
+        if (isCancelled()) return;
 
-      const { store, category } = resolved;
-      const freqDays = due.find(d => d.storeName === group.storeName && d.slug === group.slug)?.freqDays ?? DEFAULT_FREQ_DAYS;
-
-      log(`━━━ ${store.name}/${category.slug} → maps to: ${group.categoryNames.join(', ')} (every ${freqDays}d) ━━━`);
-      log(`   🗑️  Clearing stale cache...`);
-      clearCategoryCache(store.name, category.slug);
-
-      try {
-        log(`   🌐 Scraping ${store.name}/${category.slug}...`);
-        const result = await scrapeCategory(store, category, isCancelled, limit);
-
-        log(`   📦 Scraped: ${result.saved} products | Failed: ${result.failed}`);
-
-        if (result.saved === 0) {
-          log(`   ⚠️  0 products scraped — NextScrapDueAt NOT updated (will retry next run)`);
-          totalFailed++;
+        const resolved = resolveStoreConfig(group.storeName, group.slug);
+        if (!resolved) {
+          log(`⚠️  ${label} not found in urls.js (categories: ${group.categoryNames.join(', ')})`);
+          gr.completed = true; // config error: count as a failed attempt, not "unfinished"
+          statsRows.push({ runId, runStartedAt, startedBy: 'scheduler', storeName: group.storeName, storeSlug: group.slug,
+            categoryNames: group.categoryNames, status: 'error', errorMessage: 'Store/slug not found in urls.js' });
           return;
         }
+        const { store, category } = resolved;
 
-        totalScraped += result.saved;
+        try {
+          clearCategoryCache(store.name, category.slug);
+          const result = await scrapeCategory(store, category, isCancelled, limit);
+          gr.saved = result.saved;
+          gr.failed = result.failed;
+          gr.completed = !result.cancelled;
+          log(`   ${label}: ${result.saved} ok, ${result.failed} failed${result.cancelled ? ' (stopped early)' : ''}`);
 
-        if (result.products?.length > 0) {
-          const { pushed } = await pushScrapedDataToCosmos(
-            result.products,
-            `${store.name}/${category.slug}`,
-            log,
-            { storeSlug: category.slug }
-          );
-          totalPushed += pushed;
+          if (skuSets) {
+            const stats = computeStatsForBatch(result.products || [], skuSets);
+            statsRows.push({ runId, runStartedAt, startedBy: 'scheduler', storeName: store.name, storeSlug: category.slug,
+              categoryNames: group.categoryNames, status: 'ok', stats });
+            skuMatchRows.push(...collectMatchedSkuRows(result.products || [], skuSets, {
+              runId, runStartedAt, storeName: store.name, storeSlug: category.slug, categoryNames: group.categoryNames,
+            }));
+          }
+
+          if (result.products?.length > 0) {
+            const { pushed } = await pushScrapedDataToCosmos(result.products, label, () => {}, { storeSlug: category.slug });
+            summary.cosmosPushed += pushed;
+          }
+          summary.productsScraped += result.saved;
+        } catch (err) {
+          gr.completed = true;
+          log(`   ❌ ${label} failed: ${err.message}`);
+          elog('ERROR', `${label} failed: ${err.message}`);
+          statsRows.push({ runId, runStartedAt, startedBy: 'scheduler', storeName: store.name, storeSlug: category.slug,
+            categoryNames: group.categoryNames, status: 'error', errorMessage: err.message });
         }
+      }, () => { gr.timedOut = true; });
+    }));
 
-        for (const categoryName of group.categoryNames) {
-          await updateScrapedTimestamps(pool, categoryName, freqDays);
+    // 5. Stamp schedules (fresh pool: the AAD token may have expired during a long run)
+    pool = await getHealthySqlPool(pool);
+    const outcomes = scrapeControl.decideCategoryOutcomes(
+      groupResults.map(g => ({ ...g, completed: g.completed && !g.timedOut })), plan.dueCategories, cfg, new Date());
+    for (const [name, o] of outcomes) {
+      if (o.outcome === 'unfinished') { summary.categoriesUnfinished++; continue; }
+      try {
+        ({ pool } = await withSqlRetry(pool, (p) => scrapeControl.stampCategorySchedule(p, name, o),
+          { log, label: `stamp ${name}` }));
+        if (o.outcome === 'success') summary.categoriesScraped++;
+        else {
+          summary.categoriesRetry++;
+          log(`   ⚠️  ${name}: only ${o.saved}/${o.saved + o.failed} products scraped — retry in ${cfg.retryHours}h`);
+          elog('WARN', `${name}: only ${o.saved}/${o.saved + o.failed} products — retry in ${cfg.retryHours}h`);
         }
-        log(`   ⏰ Next scrape in ${freqDays} days — stamped for: ${group.categoryNames.join(', ')}`);
-        categoriesDone += group.categoryNames.length;
-
       } catch (err) {
-        log(`   ❌ Scrape failed for ${store.name}/${category.slug}: ${err.message}`);
-        totalFailed++;
+        log(`   ❌ Could not update schedule for ${name}: ${err.message}`);
+        elog('ERROR', `stamp ${name} failed: ${err.message}`);
       }
-    }, () => { totalFailed++; })));
-
-    if (categoriesDone > 0) {
-      log('\n📤 Running cleanup mapper (Cosmos → SQL CompetitorPrices)...');
-      await runCleanupMapper(log);
-      await refreshInsightsAfterScrape(log);
-    } else {
-      log('\n⚠️  No categories completed — skipping cleanup mapper');
     }
 
+    // 6. Diagnostics (never fatal)
+    try {
+      if (statsRows.length) ({ pool } = await withSqlRetry(pool, (p) => saveRunStats(p, statsRows), { log, label: 'saveRunStats' }));
+      if (skuMatchRows.length) ({ pool } = await withSqlRetry(pool, (p) => saveSkuMatchRows(p, skuMatchRows), { log, label: 'saveSkuMatchRows' }));
+    } catch (err) {
+      log(`⚠️  Scrape stats not saved: ${err.message}`);
+      elog('WARN', `Scrape stats not saved for run ${runId}: ${err.message}`);
+    }
+
+    // 7. Cosmos → CompetitorPrices → Insights (never fatal)
+    if (summary.productsScraped > 0) {
+      try {
+        await runCleanupMapper(log);
+        await refreshInsightsAfterScrape(log);
+      } catch (err) {
+        log(`❌ Cleanup mapper failed: ${err.message}`);
+        elog('ERROR', `Cleanup mapper failed: ${err.message}`);
+      }
+    }
+
+    if (externalCancel() || switchedOff) summary.status = 'cancelled';
     const totalSec = ((Date.now() - startTime) / 1000).toFixed(1);
-    log(`\n🎉 Scheduler finished in ${totalSec}s`);
-    log(`   Category mappings done : ${categoriesDone}`);
-    log(`   Products scraped       : ${totalScraped}`);
-    log(`   Cosmos pushed          : ${totalPushed}`);
-    log(`   Failed/skipped         : ${totalFailed}`);
+    summary.totalSec = Number(totalSec);
+    const line = `Scheduler done in ${totalSec}s — scraped: ${summary.categoriesScraped}, retry later: ${summary.categoriesRetry}, ` +
+                 `unfinished: ${summary.categoriesUnfinished}, products: ${summary.productsScraped}, cosmos: ${summary.cosmosPushed}`;
+    log(`🎉 ${line}`);
+    elog('INFO', line);
+    return summary;
 
   } catch (err) {
     log(`❌ Scheduler fatal error: ${err.message}`);
+    elog('ERROR', `Fatal: ${err.stack || err.message}`);
     throw err;
   } finally {
-    if (pool) await pool.close();
+    if (switchPoll) clearInterval(switchPoll);
+    if (lock?.acquired) {
+      try {
+        pool = await getHealthySqlPool(pool);
+        await scrapeControl.releaseScrapeLock(pool, lock.value);
+      } catch (err) {
+        log(`⚠️  Lock release failed (it expires by itself): ${err.message}`);
+      }
+    }
+    if (pool) { try { await pool.close(); } catch (_) {} }
   }
 }
-
 
 
 // Now async — reads live mappings from CategoryMappings table
@@ -857,15 +934,19 @@ async function getManualScraperCategories() {
     .sort((a, b) => a.categoryName.localeCompare(b.categoryName));
 }
 
+// A successful manual run also moves the category's next automatic scrape out by
+// its frequency — otherwise the scheduler scraped the same category again soon after.
+// Dates stay on InternalProducts (no schema change); the frequency comes from CategorySettings.
 async function updateManualScrapedAt(pool, categoryName) {
-  await pool.request()
+  const f = await pool.request()
     .input('Category', sql.NVarChar(200), categoryName)
-    .input('LastScrapedAt', sql.NVarChar(50), new Date().toISOString())
-    .query(`
-      UPDATE InternalProducts
-      SET LastScrapedAt = @LastScrapedAt
-      WHERE Category = @Category
-    `);
+    .query(`SELECT ScrapFreqDays FROM CategorySettings WHERE CategoryName = @Category`);
+  const freqDays = Number(f.recordset[0]?.ScrapFreqDays) > 0 ? Number(f.recordset[0].ScrapFreqDays) : scrapeControl.DEFAULT_FREQ_DAYS;
+  const now = new Date();
+  await scrapeControl.stampCategorySchedule(pool, categoryName, {
+    lastScrapedAt: now,
+    nextDueAt: new Date(now.getTime() + freqDays * 86_400_000),
+  });
 }
 
 

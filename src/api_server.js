@@ -39,7 +39,7 @@ const {
 const {
   getInsights, getInsightCounts, getInsightsExport, buildInsightsExportCsv,
   dismissInsight, bulkDismissInsights,
-} = require('./services/insightsService');
+} = require('./services/Insightsservice');
 
 const { scrapeProduct }    = require('./scraper/scrapeProduct');
 const { upsertOneProduct } = require('./services/competitorPriceService');
@@ -57,6 +57,7 @@ const { getUserScope, partitionSkus, requireWriteAccess } = require('./services/
 // Audit log (dbo.AuditEvents) — see src/audit/auditService.js
 const audit = require('./audit/auditService');
 const { MODULES, ACTIONS, SOURCES, STATUS } = audit;
+const scrapeControl = require('./scheduler/scrapeControl'); // automated-scraping switches + run lock
 
 const app  = express();
 const PORT = process.env.PORT || 8000;
@@ -66,9 +67,25 @@ const PORT = process.env.PORT || 8000;
 // app.js (or wherever you set up Express)
 const { log } = require('../blobLogger');
 
-// request logging
+// request logging — ONE line per request, written when it ends:
+//   POST /api/push-to-shopify 200 812ms user=a@tpstech.in ip=1.2.3.4
+// Level: INFO for 1xx-3xx, WARN for 4xx, ERROR for 5xx and for requests the
+// client gave up on before an answer was sent ("ABORTED").
 app.use((req, res, next) => {
-  log('INFO', 'app.js', 'requestLogger', `${req.method} ${req.originalUrl} - IP: ${req.ip}`);
+  const start = process.hrtime.bigint();
+  let done = false;
+  const finish = (aborted) => {
+    if (done) return;
+    done = true;
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    const user = req.session?.user?.email || '-';
+    const status = aborted ? 'ABORTED' : res.statusCode;
+    const level = aborted || res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
+    log(level, 'api_server.js', 'requestLogger',
+      `${req.method} ${req.originalUrl} ${status} ${ms.toFixed(0)}ms user=${user} ip=${req.ip}`);
+  };
+  res.on('finish', () => finish(false));
+  res.on('close',  () => finish(!res.writableFinished));
   next();
 });
 
@@ -81,6 +98,31 @@ app.use(cors({
 }));
 // Default limit is 100kb - a full-catalog stock export sends ~8,500 SKUs (~130kb).
 app.use(express.json({ limit: '2mb' }));
+
+// ── Clean incoming SKUs the same way InternalProducts stores them ──
+// InternalProducts.SKU_ID holds the CLEANED SKU (normalizeSKU: Greek/Cyrillic
+// look-alikes -> Latin, invisible characters removed, special spaces/hyphens
+// -> normal, ™ kept). A SKU pasted into an upload straight from Shopify may
+// still have the original characters, so it is cleaned here before any
+// "WHERE SKU_ID = ..." lookup. Cleaning an already-clean SKU changes nothing.
+const { normalizeSKU } = require('./services/azureSqlService');
+const SKU_ROUTES = new Set([
+  '/api/update-pp', '/api/push-to-shopify', '/api/validate-skus',
+  '/api/bulk-update-pp', '/api/stock-snapshot', '/api/bulk-update-stock',
+]);
+const cleanSkuValue = (v) => (typeof v === 'string' ? (normalizeSKU(v) ?? '') : v);
+app.use((req, res, next) => {
+  if (!SKU_ROUTES.has(req.path) || !req.body || typeof req.body !== 'object') return next();
+  const b = req.body;
+  if (typeof b.skuId === 'string') b.skuId = cleanSkuValue(b.skuId);
+  if (Array.isArray(b.skus)) b.skus = b.skus.map(cleanSkuValue);
+  if (Array.isArray(b.rows)) {
+    for (const row of b.rows) {
+      if (row && typeof row.skuId === 'string') row.skuId = cleanSkuValue(row.skuId);
+    }
+  }
+  next();
+});
 
 // Trust proxy — required for secure cookies behind Azure's load balancer
 app.set('trust proxy', 1);
@@ -1827,7 +1869,7 @@ app.post('/api/stock-snapshot', requireAuth, async (req, res) => {
 // live, and the final per-location result the sheet would use.
 // NOTE: a "+" inside a SKU must be written as %2B in the URL.
 app.get('/api/stock-check', requireRole(['admin', 'supervisor']), async (req, res) => {
-  const skus = [].concat(req.query.sku || []).map(s => String(s).trim()).filter(Boolean);
+  const skus = [].concat(req.query.sku || []).map(s => normalizeSKU(String(s)) || '').filter(Boolean);
   if (skus.length === 0 || skus.length > 20) {
     return res.status(400).json({ success: false, error: 'Pass 1-20 SKUs, e.g. /api/stock-check?sku=YD3200C5FHBOX' });
   }
@@ -1838,7 +1880,7 @@ app.get('/api/stock-check', requireRole(['admin', 'supervisor']), async (req, re
     const result = {};
     for (const sku of skus) result[sku] = { dbView: {}, final: {} };
     for (const r of viewRows) {
-      const k = String(r.sku || '').trim();
+      const k = normalizeSKU(r.sku) || '';
       if (wanted.has(k.toLowerCase())) {
         const target = skus.find(x => x.toLowerCase() === k.toLowerCase());
         result[target].dbView[String(r.location_name).trim()] = Number(r.quantity);
@@ -2134,6 +2176,8 @@ app.get('/api/category-settings', requireAuth, async (req, res) => {
   let pool;
   try {
     pool = await getSqlPool();
+    // Scrape dates live on InternalProducts (NVarChar ISO strings). Next Scrape Due
+    // is returned too — it used to always show "—" because it was never selected.
     const result = await pool.request().query(`
       SELECT
         cs.CategoryName,
@@ -2145,13 +2189,13 @@ app.get('/api/category-settings', requireAuth, async (req, res) => {
         cs.IsScrapEnabled,
         cs.UpdatedAt,
         cs.UpdatedBy,
-        MAX(ip.LastScrapedAt) AS LastScrapedAt
+        ip.LastScrapedAt,
+        ip.NextScrapDueAt
       FROM CategorySettings cs
-      LEFT JOIN InternalProducts ip ON ip.Category = cs.CategoryName
-      GROUP BY
-        cs.CategoryName, cs.GST, cs.CostOfBusiness, cs.ProfitMargin,
-        cs.PPLookbackDays, cs.ScrapFreqDays, cs.IsScrapEnabled,
-        cs.UpdatedAt, cs.UpdatedBy
+      LEFT JOIN (
+        SELECT Category, MAX(LastScrapedAt) AS LastScrapedAt, MAX(NextScrapDueAt) AS NextScrapDueAt
+        FROM InternalProducts GROUP BY Category
+      ) ip ON ip.Category = cs.CategoryName
       ORDER BY cs.CategoryName
     `);
     // Restricted salespeople only get the categories they are assigned to.
@@ -2188,7 +2232,7 @@ app.get('/api/internal-categories', requireAuth, async (req, res) => {
 });
 
 // ── PUT /api/category-settings/:category ─────────────────────
-app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', 'supervisor']), async (req, res) => {
+app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', 'supervisor']), requireWriteAccess, async (req, res) => {
   const categoryName = decodeURIComponent(req.params.category);
   const { GST, CostOfBusiness, ProfitMargin, PPLookbackDays, ScrapFreqDays, IsScrapEnabled } = req.body;
   const updatedBy = req.session?.user?.email || 'unknown';
@@ -2238,6 +2282,10 @@ app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', '
               FROM CategorySettings WHERE CategoryName = @CategoryName`);
     const oldRow = oldRes.recordset[0] || null;
 
+    // A field left OUT of the body keeps its stored value (it used to be wiped to
+    // NULL — the Scraping Config edit never sends PPLookbackDays). An explicit
+    // null still clears it. A new frequency applies from the next scrape on.
+    const has = (v) => (v === undefined ? 0 : 1);
     const result = await tx.request()
       .input('CategoryName',    sql.NVarChar(200),  categoryName)
       .input('GST',             sql.Decimal(5, 2),  GST            ?? null)
@@ -2246,6 +2294,12 @@ app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', '
       .input('PPLookbackDays',  sql.Int,             PPLookbackDays ?? null)
       .input('ScrapFreqDays',   sql.Int,             ScrapFreqDays  ?? 7)
       .input('IsScrapEnabled',  sql.Bit,             IsScrapEnabled ?? 1)
+      .input('HasGST',          sql.Bit, has(GST))
+      .input('HasCOB',          sql.Bit, has(CostOfBusiness))
+      .input('HasPM',           sql.Bit, has(ProfitMargin))
+      .input('HasPPL',          sql.Bit, has(PPLookbackDays))
+      .input('HasFreq',         sql.Bit, has(ScrapFreqDays) && ScrapFreqDays !== null ? 1 : 0)
+      .input('HasEnabled',      sql.Bit, has(IsScrapEnabled) && IsScrapEnabled !== null ? 1 : 0)
       .input('UpdatedBy',       sql.NVarChar(150),   updatedBy)
       .query(`
         MERGE CategorySettings AS target
@@ -2254,12 +2308,12 @@ app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', '
 
         WHEN MATCHED THEN
           UPDATE SET
-            GST            = @GST,
-            CostOfBusiness = @CostOfBusiness,
-            ProfitMargin   = @ProfitMargin,
-            PPLookbackDays = @PPLookbackDays,
-            ScrapFreqDays  = @ScrapFreqDays,
-            IsScrapEnabled = @IsScrapEnabled,
+            GST            = CASE WHEN @HasGST = 1 THEN @GST ELSE target.GST END,
+            CostOfBusiness = CASE WHEN @HasCOB = 1 THEN @CostOfBusiness ELSE target.CostOfBusiness END,
+            ProfitMargin   = CASE WHEN @HasPM  = 1 THEN @ProfitMargin ELSE target.ProfitMargin END,
+            PPLookbackDays = CASE WHEN @HasPPL = 1 THEN @PPLookbackDays ELSE target.PPLookbackDays END,
+            ScrapFreqDays  = CASE WHEN @HasFreq = 1 THEN @ScrapFreqDays ELSE target.ScrapFreqDays END,
+            IsScrapEnabled = CASE WHEN @HasEnabled = 1 THEN @IsScrapEnabled ELSE target.IsScrapEnabled END,
             UpdatedAt      = GETDATE(),
             UpdatedBy      = @UpdatedBy
 
@@ -2296,6 +2350,148 @@ app.put('/api/category-settings/:category', requireAuth, requireRole(['admin', '
     res.json({ success: true, data: newRow });
   } catch (err) {
     if (tx) { try { await tx.rollback(); } catch (_) {} }
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── PATCH /api/category-settings/:category/scrape-enabled ─────
+// Per-category automated-scraping switch (the toggle in each Scraping Config row).
+// Changes ONLY IsScrapEnabled. Automatic scraping of a category needs this AND the
+// global switch to be ON; manual "Run Scraper" ignores both.
+app.patch('/api/category-settings/:category/scrape-enabled', requireAuth, requireRole(['admin', 'supervisor']), requireWriteAccess, async (req, res) => {
+  const categoryName = decodeURIComponent(req.params.category);
+  const { enabled } = req.body || {};
+  if (typeof enabled !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'enabled must be true or false' });
+  }
+
+  let tx = null;
+  try {
+    const pool = await getSqlPool();
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const result = await tx.request()
+      .input('CategoryName', sql.NVarChar(200), categoryName)
+      .input('Enabled',      sql.Bit,           enabled ? 1 : 0)
+      .input('UpdatedBy',    sql.NVarChar(150), req.session?.user?.email || 'unknown')
+      .query(`
+        DECLARE @Old BIT = (SELECT IsScrapEnabled FROM CategorySettings WHERE CategoryName = @CategoryName);
+        UPDATE CategorySettings
+        SET IsScrapEnabled = @Enabled, UpdatedAt = GETDATE(), UpdatedBy = @UpdatedBy
+        WHERE CategoryName = @CategoryName;
+        SELECT @@ROWCOUNT AS updated, @Old AS oldValue;
+      `);
+
+    const { updated, oldValue } = result.recordset[0] || {};
+    if (!updated) {
+      await tx.rollback(); tx = null;
+      return res.status(404).json({ success: false, error: `Category not found: ${categoryName}` });
+    }
+
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.SCRAPER, action: ACTIONS.UPDATE, source: SOURCES.UI,
+      entityType: 'CATEGORY', entityId: categoryName, category: categoryName, fieldName: 'IsScrapEnabled',
+      oldValue: oldValue == null ? null : (oldValue ? 'ON' : 'OFF'), newValue: enabled ? 'ON' : 'OFF',
+      summary: `Automated scraping for ${categoryName} turned ${enabled ? 'ON' : 'OFF'}`,
+    });
+    await tx.commit(); tx = null;
+
+    res.json({ success: true, data: { CategoryName: categoryName, IsScrapEnabled: enabled } });
+  } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── GET /api/scraper/auto-scrape ──────────────────────────────
+// Global automated-scraping switch + whether a scraper run currently holds the lock.
+app.get('/api/scraper/auto-scrape', requireAuth, async (req, res) => {
+  try {
+    const pool = await getSqlPool();
+    const r = await pool.request()
+      .input('A', sql.NVarChar(100), scrapeControl.AUTO_SCRAPE_KEY)
+      .input('L', sql.NVarChar(100), scrapeControl.LOCK_KEY)
+      .query(`SELECT SettingKey, SettingValue, UpdatedAt, UpdatedBy FROM AppSettings WHERE SettingKey IN (@A, @L)`);
+    const byKey = Object.fromEntries(r.recordset.map((x) => [x.SettingKey, x]));
+    const flag = byKey[scrapeControl.AUTO_SCRAPE_KEY];
+    const lease = scrapeControl.parseLease(byKey[scrapeControl.LOCK_KEY]?.SettingValue);
+    const activeLease = lease && lease.expiresAt > new Date() ? lease : null;
+
+    res.json({
+      success: true,
+      data: {
+        enabled  : scrapeControl.parseBool(flag?.SettingValue),
+        updatedAt: flag?.UpdatedAt || null,
+        updatedBy: flag?.UpdatedBy || null,
+        running  : activeLease ? { kind: activeLease.owner.startsWith('sched') ? 'scheduled' : 'manual', until: activeLease.expiresAt } : null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── PUT /api/scraper/auto-scrape ──────────────────────────────
+// Turn automated scraping ON/OFF for everything. OFF = no category is scraped
+// automatically, whatever its own switch says. A run already in progress finishes
+// its current products and stops at its next check.
+app.put('/api/scraper/auto-scrape', requireAuth, requireRole(['admin', 'supervisor']), requireWriteAccess, async (req, res) => {
+  const { enabled } = req.body || {};
+  if (typeof enabled !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'enabled must be true or false' });
+  }
+  const updatedBy = req.session?.user?.email || 'unknown';
+
+  let tx = null;
+  try {
+    const pool = await getSqlPool();
+    tx = new sql.Transaction(pool);
+    await tx.begin();
+
+    const r = await tx.request()
+      .input('Key',       sql.NVarChar(100), scrapeControl.AUTO_SCRAPE_KEY)
+      .input('Value',     sql.NVarChar(100), enabled ? 'true' : 'false')
+      .input('UpdatedBy', sql.NVarChar(150), updatedBy)
+      .query(`
+        DECLARE @Old NVARCHAR(100) = (SELECT SettingValue FROM AppSettings WHERE SettingKey = @Key);
+        IF EXISTS (SELECT 1 FROM AppSettings WHERE SettingKey = @Key)
+          UPDATE AppSettings SET SettingValue = @Value, UpdatedAt = GETDATE(), UpdatedBy = @UpdatedBy WHERE SettingKey = @Key;
+        ELSE
+          INSERT INTO AppSettings (SettingKey, SettingValue, UpdatedAt, UpdatedBy) VALUES (@Key, @Value, GETDATE(), @UpdatedBy);
+        SELECT @Old AS oldValue, UpdatedAt FROM AppSettings WHERE SettingKey = @Key;
+      `);
+    const oldEnabled = scrapeControl.parseBool(r.recordset[0]?.oldValue);
+
+    await audit.record(tx, {
+      ...audit.actorFromReq(req), module: MODULES.SCRAPER, action: ACTIONS.UPDATE, source: SOURCES.UI,
+      entityType: 'SETTING', entityId: scrapeControl.AUTO_SCRAPE_KEY, fieldName: scrapeControl.AUTO_SCRAPE_KEY,
+      oldValue: oldEnabled ? 'ON' : 'OFF', newValue: enabled ? 'ON' : 'OFF',
+      summary: `Automated scraping (all categories) turned ${enabled ? 'ON' : 'OFF'}`,
+    });
+    await tx.commit(); tx = null;
+
+    log('INFO', 'api_server.js', 'auto-scrape', `Automated scraping turned ${enabled ? 'ON' : 'OFF'} by ${updatedBy}`);
+    res.json({ success: true, data: { enabled, updatedAt: r.recordset[0]?.UpdatedAt, updatedBy } });
+  } catch (err) {
+    if (tx) { try { await tx.rollback(); } catch (_) {} }
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── GET /api/system-health ────────────────────────────────────
+// Background job status for Settings → System Health. Read from the per-job JSON
+// files in Blob Storage (job-status/<job>.json) that the Function App writes.
+app.get('/api/system-health', requireAuth, requireRole(['admin', 'supervisor']), async (req, res) => {
+  const { getSystemHealth } = require('./monitoring/jobRuns');
+  const { getContainer } = require('./monitoring/jobStatusStore');
+  try {
+    if (!getContainer()) {
+      return res.json({ success: true, data: { jobs: [], setupRequired: true, checkedAt: new Date() } });
+    }
+    const jobs = await getSystemHealth();
+    res.json({ success: true, data: { jobs, checkedAt: new Date() } });
+  } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -2621,6 +2817,24 @@ if (categoryNames.length === 0) {
     });
   }
 
+  // Shared DB lock with the automated scheduler (Function App): a manual run
+  // never overlaps a scheduled one. Manual runs may still run side by side.
+  let manualLease;
+  try {
+    manualLease = await scrapeControl.acquireScrapeLock(await getSqlPool(), {
+      kind: 'manual', runId: id, minutes: scrapeControl.getSchedulerConfig().manualLeaseMin,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: `Could not check the scraper lock: ${err.message}` });
+  }
+  if (!manualLease.acquired) {
+    const until = manualLease.heldBy?.expiresAt;
+    return res.status(409).json({
+      success: false,
+      error: `An automated scraping run is in progress${until ? ` (lock expires ${until.toISOString()})` : ''}. Try again after it finishes.`,
+    });
+  }
+
   const job = {
     status         : 'running',
     startedAt      : new Date().toISOString(),
@@ -2711,6 +2925,13 @@ const outcome = await runManualScraper({
       scraperNote({ action: ACTIONS.FINISH, source: SOURCES.SYSTEM, status: STATUS.FAILED,
         summary: `Scraper crashed: ${String(err.message).slice(0, 300)}`, details: { jobId: id } });
       console.error(`❌ Manual scraper failed | job=${id}:`, err.message);
+    } finally {
+      // Free the shared lock once the LAST manual job in this API instance ends.
+      const othersRunning = [...scraperJobs.entries()].some(([jid, j]) => jid !== id && j.status === 'running');
+      if (!othersRunning) {
+        try { await scrapeControl.releaseScrapeLock(await getSqlPool(), manualLease.value); }
+        catch (e) { console.error('⚠️  Scraper lock release failed (it expires by itself):', e.message); }
+      }
     }
   })();
 

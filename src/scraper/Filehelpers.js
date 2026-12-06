@@ -44,8 +44,16 @@ function writeJson(filePath, data) {
  *       products_full.json    ← full scraped data for every product
  *       products_prices.json  ← lightweight price-only extract
  */
+// The Function App's code folder is read-only (run-from-package), so there the
+// scratch files go to the temp folder. SCRAPER_OUTPUT_DIR overrides both.
+function getOutputRoot() {
+  if (process.env.SCRAPER_OUTPUT_DIR) return process.env.SCRAPER_OUTPUT_DIR;
+  if (process.env.FUNCTIONS_WORKER_RUNTIME) return path.join(require('os').tmpdir(), 'aspire-scraper-output');
+  return 'output';
+}
+
 function getPaths(storeName, categorySlug) {
-  const dir = path.join('output', storeName, categorySlug);
+  const dir = path.join(getOutputRoot(), storeName, categorySlug);
   return {
     dir,
     urlsCache   : path.join(dir, 'collected_urls.json'),

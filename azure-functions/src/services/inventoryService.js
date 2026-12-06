@@ -26,15 +26,57 @@
 // ─────────────────────────────────────────────────────────────
 const sql = require('mssql');
 const { v4: uuidv4 } = require('uuid');
-const { fetchInventoryViewRows } = require('./azureSqlService');
+const { fetchInventoryViewRows, normalizeSKU, loadListingsIndex, pickListing } = require('./azureSqlService');
 const { fetchLiveInventoryLevels, fetchShopifyLocations, setInventoryQuantities } = require('./shopifyService');
 const { log } = require('../../blobLogger');
 
 const PUSH_BATCH_SIZE = 100;
 const LOG_BATCH_SIZE  = 50;
 
+// Location names / ids: printable ASCII only (unchanged).
 const clean = (v) => String(v ?? '').replace(/[^\x20-\x7E]/g, '').trim();
 const key   = (v) => clean(v).toLowerCase();
+
+// SKUs: the SAME cleaning as InternalProducts (Greek/Cyrillic look-alikes ->
+// Latin, invisible chars removed, special spaces/hyphens -> normal, ™ kept).
+// Deleting non-ASCII here made "\u039A\u03A1.1800H.001" in the view become ".1800h.001"
+// while the sheet/DB has "KP.1800H.001", so the two never matched.
+const skuClean = (v) => normalizeSKU(v) || '';
+const skuKey   = (v) => skuClean(v).toLowerCase();
+
+// When several Shopify listings clean to the same SKU, use the SAME listing the
+// syncs show (resolveSkuCollisions rule), so stock goes to that listing only.
+// If the SKU view can't be read: original-equals-cleaned first, then text order.
+async function chooseRawSkus(viewRows, wanted) {
+  const rawsByKey = new Map();
+  for (const r of viewRows) {
+    const k = skuKey(r.sku);
+    if (!k || (wanted && !wanted.has(k))) continue;
+    if (!rawsByKey.has(k)) rawsByKey.set(k, new Set());
+    rawsByKey.get(k).add(r.sku);
+  }
+  const chosen = new Map(); // key -> raw sku
+  let index = null;
+  for (const [k, raws] of rawsByKey) {
+    if (raws.size === 1) { chosen.set(k, [...raws][0]); continue; }
+    if (index === null) {
+      try { index = await loadListingsIndex(); }
+      catch (err) {
+        index = false;
+        log('WARN', 'inventoryService.js', 'chooseRawSkus', `Shopify SKU view unavailable: ${err.message}`);
+      }
+    }
+    const winnerRaw = index ? pickListing(index.get(k)).winner?._rawSKU : undefined;
+    const pick = (winnerRaw !== undefined && raws.has(winnerRaw))
+      ? winnerRaw
+      : [...raws].sort((a, b) =>
+          ((b === skuClean(b)) - (a === skuClean(a))) || (a < b ? -1 : a > b ? 1 : 0))[0];
+    chosen.set(k, pick);
+    log('WARN', 'inventoryService.js', 'chooseRawSkus',
+      `${raws.size} Shopify listings clean to SKU "${skuClean(pick)}"; using the listing the sync shows`);
+  }
+  return chosen;
+}
 
 function httpError(status, message, extra = {}) {
   const err = new Error(message);
@@ -63,26 +105,28 @@ function httpError(status, message, extra = {}) {
 // skipLive: a reason string → don't call Shopify per item, use the view's quantities (large exports).
 async function getStockSnapshot(skus = null, { requireLive = false, skipLive = null } = {}) {
   const viewRows = await fetchInventoryViewRows();
-  const wanted   = skus ? new Set(skus.map(key)) : null;
+  const wanted   = skus ? new Set(skus.map(skuKey)) : null;
+  const chosenRaw = await chooseRawSkus(viewRows, wanted);
 
   let locationIds = new Map();   // locKey -> { name, id }
   const viewNameById = new Map();
   const items = new Map();
 
-  if (skus) for (const s of skus) if (clean(s)) items.set(key(s), { sku: clean(s), itemId: null, levels: new Map() });
+  if (skus) for (const s of skus) if (skuClean(s)) items.set(skuKey(s), { sku: skuClean(s), itemId: null, levels: new Map() });
 
   for (const r of viewRows) {
-    const sku  = clean(r.sku);
+    const sku  = skuClean(r.sku);
     const name = clean(r.location_name);
     const locId = clean(r.location_id);
     if (!sku || !name) continue;
 
     if (!locationIds.has(key(name))) locationIds.set(key(name), { name, id: locId });
     viewNameById.set(locId, name);
-    if (wanted && !wanted.has(key(sku))) continue;
+    if (wanted && !wanted.has(skuKey(sku))) continue;
+    if (chosenRaw.get(skuKey(sku)) !== r.sku) continue; // another listing of the same cleaned SKU
 
-    if (!items.has(key(sku))) items.set(key(sku), { sku, itemId: null, levels: new Map() });
-    const it = items.get(key(sku));
+    if (!items.has(skuKey(sku))) items.set(skuKey(sku), { sku, itemId: null, levels: new Map() });
+    const it = items.get(skuKey(sku));
     it.itemId = clean(r.item_id) || it.itemId;
     it.levels.set(key(name), {
       locationName: name,
@@ -237,7 +281,7 @@ async function applyStockUpdates(pool, { rows, updatedBy, ppSessionId = null, fi
   let unchanged = 0;
 
   for (const r of rows) {
-    const item = snapshot.items.get(key(r.skuId));
+    const item = snapshot.items.get(skuKey(r.skuId));
     for (const [header, raw] of Object.entries(r.stock || {})) {
       const loc     = snapshot.locationIds.get(key(header));
       const level   = item.levels.get(key(header));

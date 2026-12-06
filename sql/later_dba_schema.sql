@@ -1,0 +1,39 @@
+-- sql/later_dba_schema.sql
+-- ─────────────────────────────────────────────────────────────
+-- NOT USED BY THE CURRENT CODE. Optional future schema changes that need DDL
+-- rights (ALTER / CREATE), for a DBA to review later. The current code keeps scrape
+-- dates on InternalProducts and job status as JSON files in Blob Storage, so
+-- nothing here has to run. If any of it is adopted, the code must be changed too.
+-- ─────────────────────────────────────────────────────────────
+
+-- 1. Backups before any change (SELECT INTO creates tables → DDL)
+-- SELECT * INTO dbo.CategorySettings_bak_YYYYMMDD FROM dbo.CategorySettings;
+-- SELECT * INTO dbo.AppSettings_bak_YYYYMMDD      FROM dbo.AppSettings;
+
+-- 2. Scrape schedule per category instead of per InternalProducts row
+-- ALTER TABLE dbo.CategorySettings ADD LastScrapedAt  DATETIME2(0) NULL;
+-- ALTER TABLE dbo.CategorySettings ADD NextScrapDueAt DATETIME2(0) NULL;
+-- GO
+-- UPDATE cs SET cs.LastScrapedAt = src.LastScrapedAt, cs.NextScrapDueAt = src.NextScrapDueAt
+-- FROM dbo.CategorySettings cs
+-- JOIN (SELECT Category,
+--              MAX(TRY_CONVERT(DATETIME2(0), LEFT(LastScrapedAt, 19), 126))  AS LastScrapedAt,
+--              MAX(TRY_CONVERT(DATETIME2(0), LEFT(NextScrapDueAt, 19), 126)) AS NextScrapDueAt
+--       FROM dbo.InternalProducts GROUP BY Category) src ON src.Category = cs.CategoryName;
+
+-- 3. Job run history in SQL instead of Blob JSON
+-- CREATE TABLE dbo.JobRuns (
+--   RunId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_JobRuns PRIMARY KEY,
+--   JobName      NVARCHAR(100)  NOT NULL,
+--   TriggerType  NVARCHAR(30)   NOT NULL,
+--   Host         NVARCHAR(100)  NULL,
+--   StartedAt    DATETIME2(0)   NOT NULL CONSTRAINT DF_JobRuns_StartedAt DEFAULT SYSUTCDATETIME(),
+--   EndedAt      DATETIME2(0)   NULL,
+--   Status       NVARCHAR(20)   NOT NULL,
+--   DurationSec  DECIMAL(10,1)  NULL,
+--   RowsAffected INT            NULL,
+--   Summary      NVARCHAR(1000) NULL,
+--   ErrorMessage NVARCHAR(4000) NULL,
+--   AlertSent    BIT            NOT NULL CONSTRAINT DF_JobRuns_AlertSent DEFAULT 0
+-- );
+-- CREATE INDEX IX_JobRuns_Job_Started ON dbo.JobRuns (JobName, StartedAt DESC) INCLUDE (Status, AlertSent);

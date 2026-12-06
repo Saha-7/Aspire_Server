@@ -56,6 +56,17 @@ function normalizeDays(days) {
 const splitCategories = (value) =>
   (value || "").split(CATEGORY_DELIMITER).map((c) => c.trim()).filter(Boolean);
 
+// ── Role-based scope (see accessScope.js) ─────────────────────
+// A restricted user may only see alerts for products in their assigned
+// (category, brand) pairs. NO_LISTING alerts have no product row (so no
+// brand): they are visible when the user is assigned anything in that category.
+function alertAllowed(scope, row) {
+  if (!scope || scope.unrestricted) return true;
+  const cats = splitCategories(row.Category);
+  if (row.AlertType === "NO_LISTING") return cats.some((c) => scope.allowsCategory(c));
+  return cats.some((c) => scope.allows(c, row.Brand));
+}
+
 // ── Compute LOW_PRICE / HIGH_PRICE candidates ─────────────────
 async function computePriceAlerts(pool, thresholdPct) {
   const result = await pool.request().query(`
@@ -202,13 +213,31 @@ function buildTVP(alertType, rows) {
 
 // ── Reconcile one alert type's freshly-computed set against InsightAlerts.
 // Only touches rows of THIS AlertType. ────────────────────────────────
+// A dismissal applies to the data you saw when you dismissed it. By default
+// (INSIGHTS_REOPEN_ON_RESCRAPE != "false") a dismissed alert COMES BACK on top of
+// the list once a newer scrape of that SKU still confirms the condition — so
+// "dismiss everything, scrape, see what is true now" works. Alerts whose SKU was
+// not re-scraped stay dismissed. Set INSIGHTS_REOPEN_ON_RESCRAPE=false to go back
+// to "dismissed until the value itself changes".
+const REOPEN_ON_RESCRAPE =
+  String(process.env.INSIGHTS_REOPEN_ON_RESCRAPE ?? "true").toLowerCase() !== "false";
+
 async function reconcileAlertType(pool, alertType, computedRows) {
   const tvp = buildTVP(alertType, computedRows);
+
+  // true while the alert must STAY hidden: dismissed, value unchanged, and (when
+  // the reopen rule is on) no scrape newer than the dismissal has re-confirmed it.
+  // ISNULL guards: a missing scrape time or dismissal time never reopens anything.
+  const stillDismissed = `(target.Status = 'dismissed'
+                          AND target.SnapshotValue = source.CurrentValue
+                          AND NOT (@Reopen = 1
+                                   AND ISNULL(source.DataScrapedAt, '19000101') > ISNULL(target.DismissedAt, '99991231')))`;
 
   await pool
     .request()
     .input("tvp", tvp)
-    .input("AlertType", sql.NVarChar(20), alertType).query(`
+    .input("AlertType", sql.NVarChar(20), alertType)
+    .input("Reopen", sql.Bit, REOPEN_ON_RESCRAPE ? 1 : 0).query(`
       MERGE InsightAlerts AS target
       USING @tvp AS source
         ON target.SKU_ID = source.SKU_ID AND target.AlertType = source.AlertType
@@ -216,8 +245,7 @@ async function reconcileAlertType(pool, alertType, computedRows) {
       WHEN MATCHED THEN
         UPDATE SET
           Status = CASE
-                     WHEN target.Status = 'dismissed'
-                          AND target.SnapshotValue = source.CurrentValue
+                     WHEN ${stillDismissed}
                        THEN target.Status          -- unchanged & dismissed: stay dismissed
                      ELSE 'active'                 -- active refresh, resolved->active, or reopen
                    END,
@@ -229,8 +257,7 @@ async function reconcileAlertType(pool, alertType, computedRows) {
           -- back (resolved->active), was reopened (dismissed + value changed), or
           -- the value changed. A plain re-confirmation keeps the old time.
           LastTriggeredAt = CASE
-                              WHEN target.Status = 'dismissed'
-                                   AND target.SnapshotValue = source.CurrentValue
+                              WHEN ${stillDismissed}
                                 THEN target.LastTriggeredAt
                               WHEN target.Status = 'active'
                                    AND target.CurrentValue = source.CurrentValue
@@ -238,8 +265,7 @@ async function reconcileAlertType(pool, alertType, computedRows) {
                               ELSE SYSDATETIME()
                             END,
           ResolvedAt = CASE
-                         WHEN target.Status = 'dismissed'
-                              AND target.SnapshotValue = source.CurrentValue
+                         WHEN ${stillDismissed}
                            THEN target.ResolvedAt
                          ELSE NULL
                        END
@@ -335,6 +361,7 @@ async function getInsights(
     minThresholdPct = null,
     skipRecompute = false,
     forceRecompute = false,
+    scope = null,          // access scope from getUserScope(); null/unrestricted = everything
   } = {},
 ) {
   const defaultThreshold = skipRecompute
@@ -382,6 +409,10 @@ async function getInsights(
   `);
 
   let rows = result.recordset;
+
+  // Role-based scope — applied BEFORE the dropdown lists are built, so a
+  // salesperson's Category/Brand dropdowns only offer their own values.
+  if (scope && !scope.unrestricted) rows = rows.filter((r) => alertAllowed(scope, r));
 
   // Parse the diff once here so neither the bell nor the dashboard has to regex it.
   for (const r of rows) {
@@ -448,7 +479,8 @@ async function getInsights(
 }
 
 // ── Tab / card counts in ONE query (replaces 4 full reads) ─────
-async function getInsightCounts(pool, { days = null } = {}) {
+async function getInsightCounts(pool, { days = null, scope = null } = {}) {
+  if (scope && !scope.unrestricted) return getScopedInsightCounts(pool, { days, scope });
   const request = pool.request();
   let timeClause = "";
   const safeDays = normalizeDays(days);
@@ -459,20 +491,59 @@ async function getInsightCounts(pool, { days = null } = {}) {
 
   const [result, defaultThreshold] = await Promise.all([
     request.query(`
-      SELECT AlertType, COUNT(*) AS Cnt
+      SELECT AlertType, Status, COUNT(*) AS Cnt
       FROM InsightAlerts
-      WHERE Status = 'active' ${timeClause}
-      GROUP BY AlertType
+      WHERE Status IN ('active', 'dismissed') ${timeClause}
+      GROUP BY AlertType, Status
     `),
     getThresholdPct(pool),
   ]);
 
-  const by = Object.fromEntries(result.recordset.map((r) => [r.AlertType, r.Cnt]));
-  const price = (by.LOW_PRICE || 0) + (by.HIGH_PRICE || 0);
-  const oos = by.OOS || 0;
-  const listing = by.NO_LISTING || 0;
+  const pick = (status) =>
+    Object.fromEntries(
+      result.recordset.filter((r) => r.Status === status).map((r) => [r.AlertType, r.Cnt]),
+    );
+  const sum = (by) => {
+    const price = (by.LOW_PRICE || 0) + (by.HIGH_PRICE || 0);
+    const oos = by.OOS || 0;
+    const listing = by.NO_LISTING || 0;
+    return { all: price + oos + listing, price, oos, listing };
+  };
 
-  return { all: price + oos + listing, price, oos, listing, defaultThreshold };
+  // "dismissed" = the situation still exists but someone dismissed it and nothing
+  // has changed since. It comes back by itself when the value changes.
+  return { ...sum(pick("active")), dismissed: sum(pick("dismissed")), defaultThreshold };
+}
+
+// Same numbers as getInsightCounts, but only for alerts the user's scope allows.
+// Counted in JS because the scope depends on (category, brand) pairs.
+async function getScopedInsightCounts(pool, { days, scope }) {
+  const request = pool.request();
+  let timeClause = "";
+  const safeDays = normalizeDays(days);
+  if (safeDays) {
+    request.input("Days", sql.Int, safeDays);
+    timeClause = "AND a.DataScrapedAt >= DATEADD(DAY, -@Days, SYSDATETIME())";
+  }
+  const [result, defaultThreshold] = await Promise.all([
+    request.query(`
+      SELECT a.AlertType, a.Status, a.Category, ip.Brand
+      FROM InsightAlerts a
+      LEFT JOIN InternalProducts ip ON ip.SKU_ID = a.SKU_ID
+      WHERE a.Status IN ('active', 'dismissed') ${timeClause}
+    `),
+    getThresholdPct(pool),
+  ]);
+  const allowed = result.recordset.filter((r) => alertAllowed(scope, r));
+  const tally = (status) => {
+    const by = {};
+    for (const r of allowed) if (r.Status === status) by[r.AlertType] = (by[r.AlertType] || 0) + 1;
+    const price = (by.LOW_PRICE || 0) + (by.HIGH_PRICE || 0);
+    const oos = by.OOS || 0;
+    const listing = by.NO_LISTING || 0;
+    return { all: price + oos + listing, price, oos, listing };
+  };
+  return { ...tally("active"), dismissed: tally("dismissed"), defaultThreshold };
 }
 
 // ── CSV export (OOS + NO_LISTING) ──────────────────────────────
@@ -485,13 +556,13 @@ async function getInsightCounts(pool, { days = null } = {}) {
 //   OOS        → only competitors that have it IN STOCK (the stores the alert counts)
 //   NO_LISTING → every competitor that lists it
 // PP only exists for OOS (we have the product); for NO_LISTING it stays blank.
-async function getInsightsExport(pool, { alertType, category = null, brand = null, search = null, days = null } = {}) {
+async function getInsightsExport(pool, { alertType, category = null, brand = null, search = null, days = null, scope = null } = {}) {
   if (alertType !== "OOS" && alertType !== "NO_LISTING") {
     throw new Error("CSV export is only available for OOS and NO_LISTING alerts");
   }
 
   const { data: alerts } = await getInsights(pool, {
-    alertType, category, brand, search, days, sortBy: "scraped_desc", skipRecompute: true,
+    alertType, category, brand, search, days, sortBy: "scraped_desc", skipRecompute: true, scope,
   });
   if (alerts.length === 0) return { alerts: [], stores: [] };
 
@@ -517,28 +588,33 @@ async function getInsightsExport(pool, { alertType, category = null, brand = nul
       : Promise.resolve({ recordset: [] }),
   ]);
 
-  const wanted = new Set(alerts.map((a) => a.SKU_ID));
+  // SQL compares SKUs case-insensitively ('Atom V550 V2' at one store and
+  // 'ATOM V550 V2' at another are ONE product there), so the JS side must too.
+  // Before, the second spelling was dropped and the export showed 1 competitor.
+  const skuKey = (v) => String(v ?? "").trim().toUpperCase();
+  const wanted = new Set(alerts.map((a) => skuKey(a.SKU_ID)));
   const pricesBySku = new Map();
   const storeSet = new Set();
   for (const r of priceRes.recordset) {
-    if (!wanted.has(r.SKU)) continue;
+    const key = skuKey(r.SKU);
+    if (!wanted.has(key)) continue;
     const store = String(r.StoreName || "").toLowerCase();
-    if (!pricesBySku.has(r.SKU)) pricesBySku.set(r.SKU, new Map());
-    pricesBySku.get(r.SKU).set(store, r.CompetitorPrice);
+    if (!pricesBySku.has(key)) pricesBySku.set(key, new Map());
+    pricesBySku.get(key).set(store, r.CompetitorPrice);
     storeSet.add(store);
   }
-  const ppBySku = new Map(ppRes.recordset.map((r) => [r.SKU_ID, r.PP]));
+  const ppBySku = new Map(ppRes.recordset.map((r) => [skuKey(r.SKU_ID), r.PP]));
 
   const stores = [...storeSet].sort();
   const rows = alerts.map((a) => {
-    const prices = pricesBySku.get(a.SKU_ID) || new Map();
+    const prices = pricesBySku.get(skuKey(a.SKU_ID)) || new Map();
     const numeric = [...prices.values()].filter((p) => p != null).map(Number);
     return {
       SKU: a.SKU_ID,
       Title: a.Title,
       Brand: a.Brand,
       Category: splitCategories(a.Category).join(", "),
-      PP: ppBySku.get(a.SKU_ID) ?? null,
+      PP: ppBySku.get(skuKey(a.SKU_ID)) ?? null,
       CompetitorCount: prices.size,
       LowestCompetitorPrice: numeric.length ? Math.min(...numeric) : null,
       prices,
@@ -589,7 +665,17 @@ function buildInsightsExportCsv({ alerts, stores }, alertType) {
 }
 
 // ── Dismiss one alert ──────────────────────────────────────────
-async function dismissInsight(pool, id, dismissedBy) {
+async function dismissInsight(pool, id, dismissedBy, scope = null) {
+  if (scope && !scope.unrestricted) {
+    const check = await pool.request().input("Id", sql.Int, id).query(`
+      SELECT a.AlertType, a.Category, ip.Brand
+      FROM InsightAlerts a
+      LEFT JOIN InternalProducts ip ON ip.SKU_ID = a.SKU_ID
+      WHERE a.Id = @Id
+    `);
+    // Not theirs → behave exactly like "not found" (don't reveal it exists)
+    if (!check.recordset.length || !alertAllowed(scope, check.recordset[0])) return null;
+  }
   const result = await pool
     .request()
     .input("Id", sql.Int, id)
@@ -604,8 +690,23 @@ async function dismissInsight(pool, id, dismissedBy) {
 }
 
 // ── Dismiss many alerts at once ("Dismiss selected") ──────────
-async function bulkDismissInsights(pool, ids, dismissedBy) {
+async function bulkDismissInsights(pool, ids, dismissedBy, scope = null) {
   if (!Array.isArray(ids) || ids.length === 0) return [];
+  if (scope && !scope.unrestricted) {
+    const idRequest = pool.request();
+    const idParams = ids.map((id, i) => {
+      idRequest.input(`C${i}`, sql.Int, id);
+      return `@C${i}`;
+    });
+    const check = await idRequest.query(`
+      SELECT a.Id, a.AlertType, a.Category, ip.Brand
+      FROM InsightAlerts a
+      LEFT JOIN InternalProducts ip ON ip.SKU_ID = a.SKU_ID
+      WHERE a.Id IN (${idParams.join(",")})
+    `);
+    ids = check.recordset.filter((r) => alertAllowed(scope, r)).map((r) => r.Id);
+    if (ids.length === 0) return [];
+  }
 
   const request = pool.request();
   const paramNames = ids.map((id, i) => {
