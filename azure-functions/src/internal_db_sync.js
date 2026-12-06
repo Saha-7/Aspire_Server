@@ -1,5 +1,18 @@
 // src/internal_db_sync.js
 // CHANGE: TVP + MERGE now includes LastBillDate column.
+// CHANGE (SKU normalization):
+//   - SKUs are cleaned by normalizeSKU() in azureSqlService.js (look-alike
+//     Greek/Cyrillic letters -> Latin, invisible characters removed, special
+//     spaces/hyphens -> normal, real characters like the trademark sign kept).
+//   - Duplicate SKUs are resolved with resolveSkuCollisions() (fixed rule,
+//     logged) instead of "last row wins".
+//   - NEW one-time clean-up of the OLD rows that were stored under a broken
+//     SKU (e.g. ".1800H.001" for "KP.1800H.001"): see retireLegacySkuRows().
+//     Controlled by the env var SKU_MIGRATION_MODE = off | dry | apply
+//     (default dry = only logs what it WOULD do, changes nothing).
+//     In apply mode the InsightAlerts rows of each old SKU are deleted in the
+//     same transaction (history tables are left untouched).
+//
 // ManualPP_UpdatedAt / ManualPP_UpdatedBy are NEVER touched here —
 // those are owned exclusively by the manual PP update API.
 //
@@ -35,6 +48,9 @@ const { connectWithRetry } = require('./utils/connectWithRetry');
 const {
   fetchCombinedData,
   clearTokenTimers,
+  resolveSkuCollisions,
+  findUnusualChars,
+  showCodePoints,
 } = require('./services/azureSqlService.js');
 const { log } = require('../blobLogger');
 
@@ -102,6 +118,139 @@ function buildTVP(rows) {
   return table;
 }
 
+// ── One-time clean-up of OLD rows stored under a broken SKU ───────────────
+// Before the normalization fix, a SKU like "<Greek K><Greek P>.1800H.001" was
+// stored as ".1800H.001" (letters deleted), "48GQ900<nb-hyphen>B" as "48GQ900B",
+// and so on. Those old rows never match anything and are never updated again.
+// For every SKU whose OLD key differs from its NEW key we know the exact pair
+// (old, new) straight from the Shopify view, so nothing is guessed.
+//
+// SKU_MIGRATION_MODE (env var / Function App setting):
+//   off   — do nothing
+//   dry   — DEFAULT. Only logs what it would do. Changes nothing.
+//   apply — for each pair whose NEW row already exists: copy the manual PP
+//           (PP + ManualPP_UpdatedAt/By) from the old row to the new row when
+//           the new row has no manual PP and no newer bill, then DELETE the
+//           old row. All in ONE transaction: any error rolls everything back.
+// Safe to leave on: once the old rows are gone it finds nothing to do.
+const MAX_LEGACY_PAIRS = 300; // sanity limit — expected is a few dozen
+
+// modeOverride: used by scripts/sku_preview.js to force 'dry' (read-only).
+async function retireLegacySkuRows(pool, allRows, finalRows, modeOverride = null) {
+  const mode = String(modeOverride || process.env.SKU_MIGRATION_MODE || 'dry').toLowerCase();
+  if (mode === 'off') return { mode, pairs: 0 };
+
+  const live = new Set(finalRows.map(r => String(r.SKU_ID).toLowerCase()));
+  const byOld = new Map(); // oldKey -> Set(newKey)
+  for (const r of allRows) {
+    const oldKey = r._legacySKU;
+    const newKey = r.SKU_ID;
+    if (!oldKey || !newKey || oldKey === newKey) continue;
+    if (oldKey.toLowerCase() === newKey.toLowerCase()) continue;
+    if (live.has(oldKey.toLowerCase())) continue; // a real, current SKU — never touch
+    if (!byOld.has(oldKey)) byOld.set(oldKey, new Set());
+    byOld.get(oldKey).add(newKey);
+  }
+
+  console.log(`\n🧹 Legacy SKU clean-up (mode=${mode}): ${byOld.size} old→new SKU pairs found`);
+  if (byOld.size === 0) return { mode, pairs: 0 };
+
+  if (byOld.size > MAX_LEGACY_PAIRS) {
+    const msg = `Refusing to run: ${byOld.size} pairs found (limit ${MAX_LEGACY_PAIRS}). Something looks wrong — nothing was changed.`;
+    console.log(`   ❌ ${msg}`);
+    log('ERROR', 'internal_db_sync.js', 'retireLegacySkuRows', msg);
+    return { mode, pairs: byOld.size, refused: true };
+  }
+
+  // Look at the current state of every pair (read-only).
+  const plan = [];
+  for (const [oldKey, newSet] of byOld) {
+    if (newSet.size > 1) {
+      plan.push({ oldKey, newKey: [...newSet].join(' | '), action: 'SKIP-AMBIGUOUS' });
+      continue;
+    }
+    const newKey = [...newSet][0];
+    const r = await pool.request()
+      .input('o', sql.NVarChar(100), oldKey)
+      .input('n', sql.NVarChar(100), newKey)
+      .query(`
+        SELECT
+          (SELECT COUNT(*) FROM InternalProducts WHERE SKU_ID = @o)                 AS oldExists,
+          (SELECT COUNT(*) FROM InternalProducts WHERE SKU_ID = @n)                 AS newExists,
+          (SELECT ManualPP_UpdatedAt FROM InternalProducts WHERE SKU_ID = @o)       AS oldManualAt,
+          (SELECT PP FROM InternalProducts WHERE SKU_ID = @o)                       AS oldPP,
+          (SELECT ManualPP_UpdatedAt FROM InternalProducts WHERE SKU_ID = @n)       AS newManualAt,
+          (SELECT COUNT(*) FROM InsightAlerts WHERE SKU_ID = @o)                    AS oldAlerts
+      `);
+    const st = r.recordset[0];
+    let action;
+    if (!st.oldExists)      action = 'NOTHING (old row already gone)';
+    else if (!st.newExists) action = 'WAIT (new row not created yet)';
+    else                    action = `DELETE old row${st.oldManualAt && st.oldPP != null && !st.newManualAt ? ' + copy manual PP' : ''}${st.oldAlerts ? ` + ${st.oldAlerts} alert(s)` : ''}`;
+    plan.push({ oldKey, newKey, action, doIt: !!(st.oldExists && st.newExists), alerts: st.oldAlerts || 0 });
+  }
+
+  plan.slice(0, 100).forEach(p => console.log(
+    `   → "${showCodePoints(p.oldKey)}"  ⇒  "${showCodePoints(p.newKey)}"   [${p.action}]`));
+  const actionable = plan.filter(p => p.doIt);
+  log('INFO', 'internal_db_sync.js', 'retireLegacySkuRows',
+    `mode=${mode}, pairs=${plan.length}, actionable=${actionable.length}. ` +
+    plan.slice(0, 20).map(p => `"${showCodePoints(p.oldKey)}"=>"${showCodePoints(p.newKey)}" [${p.action}]`).join(' | '));
+
+  if (mode !== 'apply') {
+    const alertsToRemove = actionable.reduce((n, p) => n + p.alerts, 0);
+    console.log(`   (dry run — nothing changed. Set SKU_MIGRATION_MODE=apply to perform: ${actionable.length} rows and ${alertsToRemove} InsightAlerts would be removed)`);
+    return { mode, pairs: plan.length, actionable: actionable.length, alertsToRemove, plan };
+  }
+
+  const tx = new sql.Transaction(pool);
+  await tx.begin();
+  try {
+    let copied = 0, deleted = 0, alertsDeleted = 0;
+    for (const p of actionable) {
+      const up = await new sql.Request(tx)
+        .input('o', sql.NVarChar(100), p.oldKey)
+        .input('n', sql.NVarChar(100), p.newKey)
+        .query(`
+          UPDATE n
+          SET n.PP = o.PP,
+              n.ManualPP_UpdatedAt = o.ManualPP_UpdatedAt,
+              n.ManualPP_UpdatedBy = o.ManualPP_UpdatedBy
+          FROM InternalProducts n
+          CROSS JOIN InternalProducts o
+          WHERE n.SKU_ID = @n AND o.SKU_ID = @o
+            AND o.ManualPP_UpdatedAt IS NOT NULL
+            AND o.PP IS NOT NULL   -- a manual date with no PP left is not worth copying
+            AND n.ManualPP_UpdatedAt IS NULL
+            AND (n.LastBillDate IS NULL OR CAST(n.LastBillDate AS DATE) <= CAST(o.ManualPP_UpdatedAt AS DATE))
+        `);
+      copied += up.rowsAffected[0] || 0;
+
+      // Alerts of the old SKU point at a row that is about to disappear.
+      // History tables (AuditEvents, InventoryUpdateLog, ...) are NOT touched.
+      const delAlerts = await new sql.Request(tx)
+        .input('o', sql.NVarChar(100), p.oldKey)
+        .query(`DELETE FROM InsightAlerts WHERE SKU_ID = @o`);
+      alertsDeleted += delAlerts.rowsAffected[0] || 0;
+
+      const del = await new sql.Request(tx)
+        .input('o', sql.NVarChar(100), p.oldKey)
+        .query(`DELETE FROM InternalProducts WHERE SKU_ID = @o`);
+      deleted += del.rowsAffected[0] || 0;
+    }
+    await tx.commit();
+    console.log(`   ✅ Clean-up applied — manual PP copied: ${copied}, old rows deleted: ${deleted}, alerts deleted: ${alertsDeleted}`);
+    log('INFO', 'internal_db_sync.js', 'retireLegacySkuRows',
+      `APPLIED — manual PP copied: ${copied}, old rows deleted: ${deleted}, alerts deleted: ${alertsDeleted}`);
+    return { mode, pairs: plan.length, copied, deleted, alertsDeleted };
+  } catch (err) {
+    try { await tx.rollback(); } catch (_) {}
+    console.log(`   ❌ Clean-up failed and was rolled back (nothing changed): ${err.message}`);
+    log('ERROR', 'internal_db_sync.js', 'retireLegacySkuRows', `Rolled back: ${err.message}`);
+    return { mode, pairs: plan.length, error: err.message };
+  }
+}
+
 async function syncInternalProducts() {
   const startTime = Date.now();
   log('INFO', 'internal_db_sync.js', 'syncInternalProducts', 'Starting internal products sync');
@@ -125,10 +274,31 @@ async function syncInternalProducts() {
   console.log(`   Valid  : ${valid.length}`);
   console.log(`   Skipped: ${skipped} (null SKU)`);
 
-  const dedupMap = new Map();
-  for (const row of valid) dedupMap.set(row.SKU_ID, row);
-  const deduped = [...dedupMap.values()];
+  // One row per SKU. When two Shopify listings normalize to the same SKU a
+  // fixed rule decides (see resolveSkuCollisions) and every case is logged.
+  const { winners: deduped, collisions } = resolveSkuCollisions(valid);
   console.log(`   Deduped: ${deduped.length} unique SKUs (removed ${valid.length - deduped.length} duplicates)`);
+  if (collisions.length > 0) {
+    console.log(`   ⚠️  ${collisions.length} SKUs have more than one Shopify listing — kept one each (original-looking SKU first, then enabled, then in stock):`);
+    collisions.slice(0, 50).forEach(c => console.log(
+      `      → "${c.sku}" ← [${c.candidates.map(x => `"${showCodePoints(x.raw)}"${x.raw === c.winnerRaw ? ' (kept)' : ''}`).join(', ')}]`));
+    log('WARN', 'internal_db_sync.js', 'syncInternalProducts',
+      `${collisions.length} SKU collisions (kept one each): ` +
+      collisions.slice(0, 20).map(c => `"${c.sku}" <- [${c.candidates.map(x => `"${showCodePoints(x.raw)}"`).join(', ')}]`).join(' | '));
+  }
+
+  // SKUs that still contain unusual non-ASCII characters after cleaning are
+  // kept exactly as they are, but listed here so nothing is silently odd.
+  const unusual = deduped
+    .map(r => ({ sku: r.SKU_ID, cps: findUnusualChars(r.SKU_ID) }))
+    .filter(x => x.cps.length > 0);
+  if (unusual.length > 0) {
+    console.log(`   ℹ️  ${unusual.length} SKUs still contain unusual characters (kept as-is):`);
+    unusual.slice(0, 10).forEach(x => console.log(`      → "${showCodePoints(x.sku)}" (${x.cps.join(', ')})`));
+    log('WARN', 'internal_db_sync.js', 'syncInternalProducts',
+      `${unusual.length} SKUs contain unusual characters kept as-is. First: ` +
+      unusual.slice(0, 5).map(x => `"${showCodePoints(x.sku)}" (${x.cps.join(',')})`).join(' | '));
+  }
 
   const activeCount  = deduped.filter(r => r.isActive   === 1).length;
   const inStockCount = deduped.filter(r => r.isInStock  === 1).length;
@@ -200,13 +370,22 @@ async function syncInternalProducts() {
   log('INFO', 'internal_db_sync.js', 'syncInternalProducts',
     `Done — Rows touched: ${result.rowsAffected[0]}, Merge time: ${mergeSec}s, Total time: ${totalSec}s`);
 
+  // One-time clean-up of old broken-SKU rows (default mode = dry run). A
+  // failure here must never fail the sync itself, which has already succeeded.
+  try {
+    await retireLegacySkuRows(pool, valid, deduped);
+  } catch (err) {
+    console.log(`   ⚠️  Legacy SKU clean-up skipped due to error: ${err.message}`);
+    log('ERROR', 'internal_db_sync.js', 'retireLegacySkuRows', `Skipped due to error: ${err.message}`);
+  }
+
   clearTokenTimers();
   await pool.close();
 
   return { rowsTouched: result.rowsAffected[0], mergeSec, totalSec };
 }
 
-module.exports = { syncInternalProducts };
+module.exports = { syncInternalProducts, retireLegacySkuRows, buildTVP, loadCategorySettings, getTargetPool };
 
 // ── Only run automatically when executed directly ─────────────
 // (`node src/internal_db_sync.js`), NOT when required by

@@ -11,8 +11,8 @@
 // calls it once at the end instead.
 // ─────────────────────────────────────────────────────────────
 
-const { fetchPage }     = require('./fetchPage');
-const { appendProduct } = require('./fileHelpers');
+const { fetchPage }     = require('./Fetchpage');
+const { appendProduct } = require('./Filehelpers');
 const { log } = require('../../blobLogger');
 
 async function scrapeProduct(store, productUrl) {
@@ -86,8 +86,8 @@ module.exports = { scrapeProduct, scrapeAndSave };
 // // Does NOT touch the DB — that's the caller's job.
 // // ─────────────────────────────────────────────────────────────
 
-// const { fetchPage }    = require('./fetchPage');
-// const { appendProduct, rebuildPriceFile } = require('./fileHelpers');
+// const { fetchPage }    = require('./Fetchpage');
+// const { appendProduct, rebuildPriceFile } = require('./Filehelpers');
 // const { log } = require('../../blobLogger');
 
 // /**

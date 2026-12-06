@@ -1,5 +1,8 @@
 'use strict';
 
+// Every run updates job-status/<job>.json in Blob Storage and failures send an alert mail
+// (see src/monitoring/jobRuns.js). The error is re-thrown so the Functions host
+// also records the invocation as FAILED (timer triggers are not retried).
 module.exports = async function (context, myTimer) {
   const timeStamp = new Date().toISOString();
   context.log('⏰ sp-only-sync-trigger fired:', timeStamp);
@@ -14,13 +17,17 @@ module.exports = async function (context, myTimer) {
 
   try {
     wl('INFO', `fired at ${timeStamp}`);
-    const { syncSPOnly } = require('../src/sp_only_sync');
-    const result = await syncSPOnly();
+    const { runJob } = require('../src/monitoring/jobRuns');
+    const result = await runJob('sp-only-sync', async () => {
+      const { syncSPOnly } = require('../src/sp_only_sync');
+      return syncSPOnly();
+    }, { trigger: 'timer', logFn: (m) => context.log(m) });
     wl('INFO', `done — rows changed: ${result.rowsChanged}, total: ${result.totalSec}s`);
     context.log(`✅ SP-only sync completed — ${result.rowsChanged} rows changed`);
   } catch (err) {
     wl('ERROR', `failed: ${err.stack || err.message}`);
     context.log.error('❌ SP-only sync failed:', err.stack || err.message);
+    throw err;
   } finally {
     if (blob) await blob.flush();
   }
